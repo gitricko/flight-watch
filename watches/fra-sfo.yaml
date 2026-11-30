@@ -1,0 +1,92 @@
+# flightwatch - watch #1
+#
+# The captain's initial requirement, captured verbatim from the design board
+# (2026-11-28) and shipped as the first config instance of the watch model.
+# The full requirement text lives in README.md; this file is its machine form.
+#
+# Schema v1. Every field here is documented in README.md under "Config
+# reference". Unknown keys are rejected rather than ignored, so a typo in a
+# future watch reads as an error instead of a silent default.
+
+schema_version: 1
+
+# Identity and route. One-way: the stay is handled by return flexibility, not
+# by a return ticket, so the watch tracks one-way departure days and the
+# cheapest day-pair is picked from the stored history.
+watch_id: fra-sfo-1
+origin: FRA
+destination: SFO
+trip: oneway
+
+# price-first: flexible dates, cheapest fare is the objective. The
+# availability-first mode (fixed dates + class + airline) is the slot reserved
+# for the captain's later 2nd watch and is not used here.
+mode: price_first
+
+# Cabin. A list, so a later watch can span several without a schema change;
+# watch #1 asks for the cheapest economy fare.
+cabins: [economy]
+
+# Rolling look-ahead window: the scan horizon is indefinite, so the window is
+# always anchored to today and slides forward on every poll. It covers the next
+# ~3 months and stretches toward 6 months when extending is cheap.
+date_window:
+  days: 90
+  max_days: 180
+
+# No more than 1 stop; non-stop is ideal, so a cheaper 1-stop fare still wins
+# the price ranking but a non-stop is preferred at equal price.
+stop_policy:
+  max_stops: 1
+  prefer_nonstop: true
+
+# Minimum stay 1 week. The watch stores one-way departure days, and the
+# day-pair (departure + return, 7 to 14 days later) is chosen by the summary
+# and alert logic from the stored history. Nothing under 7 days is ever
+# selected; longer stays are welcome when they price cheaper.
+min_stay_days: 7
+return_flexibility_days: [7, 14]
+
+# Currency follows the origin airport - this FRA watch is EUR. A later watch
+# departing Singapore would default to SGD.
+currency: EUR
+
+# Alert rule: notify when the captured price is a new all-time low for the
+# watch, or drops at least 10% below the recent low over the last 14 days.
+alert:
+  rule: new_all_time_low
+  recent_drop_percent: 10
+  recent_window_days: 14
+  # The captain explicitly wants "keep reminding until I clear it".
+  repeat_until_cleared: true
+
+# Two delivery channels, both mandatory per the captain's settled default:
+#  * captain_hold - the durable firstmate captain-held reminder that repeats
+#    until the captain clears it (same mechanism as the property-tax / ICA
+#    reminders; firstmate turns it into a repeating chat reminder).
+#  * summary_file - a persistent human-readable monitor summary the captain
+#    can read directly.
+delivery:
+  captain_hold: true
+  captain_hold_task: flightwatch-alert-fra-sfo-1
+  summary_file: state/flightwatch-summary.md
+
+# Source and cadence. Google Flights data over plain HTTP/JSON; the
+# headless-Chromium fallback slots in as transport: chromium later without any
+# caller change.
+source: google_flights
+transport: http_json
+interval_hours: 6
+
+# Forward-compatible fields for the captain's later availability watch. Left
+# empty here because watch #1 does not constrain them.
+airlines: []
+depart_after: ""
+depart_before: ""
+return_after: ""
+return_before: ""
+passengers: 1
+
+notes: >-
+  Cheapest fare found, FRA -> SFO, one-way. Flexible start date, minimum stay
+  1 week, at most 1 stop, non-stop preferred. Scan indefinitely on a 6h cadence.
