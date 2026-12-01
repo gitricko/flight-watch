@@ -33,10 +33,186 @@ from flightwatch.fetch import (
 )
 from flightwatch.alerts import evaluate, _pct_below
 from flightwatch.prices import PricePoint
-from flightwatch.store import Store, check_schema
+from flightwatch.store import Store, check_schema, implausible_prices_in_store
+from flightwatch.fareguard import (
+    FareGuard,
+    implausible_prices,
+    min_duration_minutes,
+    screen,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _FIXTURES = os.path.join(HERE, "fixtures")
+
+ROUTE = ("FRA", "SFO")
+GUARD = FareGuard()
+
+
+def _pt(day, stops, carrier, units, dur, cap, cabin="economy", watch_id="w"):
+    """One PricePoint the way stored rows look in production."""
+    return PricePoint(
+        watch_id=watch_id, departure_date=day, stop_count=stops, cabin=cabin,
+        price_cents=units * 100, currency="EUR", captured_at=cap,
+        carrier=carrier, total_duration_minutes=dur,
+    )
+
+
+# --- fare guard (the placeholder-fare filter) ------------------------------
+
+
+class FareGuardTests(unittest.TestCase):
+    """Rules 1-3: refuse the placeholder run, never refuse a real fare."""
+
+    REAL_CAP = "2026-11-28T23:26:00+00:00"
+
+    def test_flat_run_with_impossible_duration_is_refused(self):
+        # The observed placeholder: 15 far-out days, one byte-identical EUR 360,
+        # durations alternating between impossible (196) and long (960/965).
+        seq = [
+            ("2027-01-14", 196), ("2027-01-15", 965), ("2027-01-19", 196),
+            ("2027-01-20", 960), ("2027-01-21", 196), ("2027-01-22", 965),
+            ("2027-01-23", 965), ("2027-01-24", 196), ("2027-01-25", 960),
+            ("2027-01-26", 196), ("2027-01-27", 960), ("2027-01-28", 196),
+            ("2027-01-29", 965), ("2027-01-30", 965), ("2027-01-31", 196),
+        ]
+        points = [_pt(day, 1, "TP", 360, dur, self.REAL_CAP) for day, dur in seq]
+        verdict = screen(points, ROUTE, GUARD)
+        self.assertEqual(verdict.rejected_count, 15)
+        self.assertEqual({r.price_cents for r in verdict.rejected}, {36000})
+        self.assertEqual(verdict.accepted, ())
+        # The reason names the byte-identical run and a corroborating tell.
+        detail = verdict.rejected[0].detail
+        self.assertIn("byte-identical 360.00", detail)
+        self.assertTrue("inconsistent durations" in detail or "below the" in detail)
+        # Sibling band: the EUR 367 on the same far-out family joins the refusal.
+        points.append(_pt("2027-02-12", 1, "TP", 367, 196, self.REAL_CAP))
+        verdict2 = screen(points, ROUTE, GUARD)
+        self.assertIn(36700, {r.price_cents for r in verdict2.rejected})
+
+    def test_flat_run_without_a_tell_is_kept(self):
+        # A genuine far-out flat block: 15 days at byte-identical EUR 1648,
+        # consistent plausible non-stop durations, no duration tell.
+        days = [
+            "2027-01-14", "2027-01-15", "2027-01-16", "2027-01-17",
+            "2027-01-18", "2027-01-19", "2027-01-20", "2027-01-21",
+            "2027-01-22", "2027-01-23", "2027-01-24", "2027-01-25",
+            "2027-01-26", "2027-01-27", "2027-01-28",
+        ]
+        points = [_pt(day, 0, "UA", 1648, 695, self.REAL_CAP) for day in days]
+        verdict = screen(points, ROUTE, GUARD)
+        self.assertEqual(verdict.rejected_count, 0)
+        self.assertEqual(len(verdict.accepted), 15)
+
+    def test_long_connection_cheap_fare_is_kept(self):
+        # The defect of the previous guard attempt, exactly: the real
+        # captain-verified near-term fares must survive. The TAP fare carries
+        # a long Lisbon layover, and the parser reads its duration as 196 min
+        # - far below the route floor. Rule 3 says a duration or connection
+        # length can NEVER refuse a fare on its own, so all of these stay.
+        floor = min_duration_minutes(ROUTE, 1)
+        points = [
+            _pt("2026-12-06", 1, "TP", 493, 196, self.REAL_CAP),
+            _pt("2026-12-07", 1, "TP", 493, 960, self.REAL_CAP),
+            _pt("2026-12-10", 1, "TP", 493, 196, self.REAL_CAP),
+            _pt("2026-12-11", 1, "TP", 493, 196, self.REAL_CAP),
+            _pt("2026-12-12", 1, "TP", 493, 965, self.REAL_CAP),
+            _pt("2026-12-13", 1, "TP", 493, 196, self.REAL_CAP),
+            _pt("2026-12-01", 1, "TP", 877, 196, self.REAL_CAP),
+            _pt("2026-12-02", 1, "TK", 970, 191, self.REAL_CAP),
+        ]
+        # Several of these read a duration far below the route floor - the
+        # evidence the old guard used as a drop rule. Under Rule 3 it means
+        # nothing on its own, so every fare survives.
+        self.assertTrue(all(p.total_duration_minutes < floor for p in points if p.total_duration_minutes < 900))
+        self.assertTrue(any(p.total_duration_minutes >= floor for p in points))
+        verdict = screen(points, ROUTE, GUARD)
+        self.assertEqual(verdict.rejected_count, 0)
+        self.assertEqual(len(verdict.accepted), 8)
+        self.assertEqual({p.price_cents for p in verdict.accepted}, {49300, 87700, 97000})
+
+    def test_far_out_flat_run_of_real_fares_is_kept(self):
+        # Even a far-out byte-identical run (5+ days) with plausible, consistent
+        # durations is kept: corroboration decides, not the run alone.
+        days = ["2027-03-%02d" % i for i in range(1, 7)]
+        points = [_pt(day, 1, "TK", 970, 1010, self.REAL_CAP) for day in days]
+        verdict = screen(points, ROUTE, GUARD)
+        self.assertEqual(verdict.rejected_count, 0)
+        self.assertEqual(len(verdict.accepted), 6)
+
+    def test_connection_length_alone_never_refuses(self):
+        # A single fare with an absurd connection AND a short duration is kept:
+        # Rule 3 forbids any standalone drop rule.
+        points = [_pt("2027-01-14", 1, "XX", 50, 196, self.REAL_CAP)]
+        verdict = screen(points, ROUTE, GUARD)
+        self.assertEqual(verdict.rejected_count, 0)
+
+
+# --- fare guard Rule 4: the quarantine-aware reads --------------------------
+
+
+class QuarantineReadTests(unittest.TestCase):
+    """Rule 4: legacy placeholder rows never set the all-time low."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(os.path.join(self.tmp.name, "db.sqlite"))
+        self.cap = "2026-11-28T23:26:00+00:00"
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_legacy_placeholder_rows_do_not_set_all_time_low(self):
+        rows = [
+            _pt(day, 1, "TP", 360, 196, self.cap)
+            for day in (
+                "2027-01-14", "2027-01-15", "2027-01-19", "2027-01-20",
+                "2027-01-21", "2027-01-22", "2027-01-23", "2027-01-24",
+                "2027-01-25", "2027-01-26", "2027-01-27", "2027-01-28",
+                "2027-01-29", "2027-01-30", "2027-01-31",
+            )
+        ]
+        rows.append(_pt("2027-02-12", 1, "TP", 367, 196, self.cap))
+        rows.append(_pt("2026-12-06", 1, "TP", 493, 196, self.cap))
+        rows.append(_pt("2027-01-18", 1, "AA", 433, 888, self.cap))
+        self.store.append_points(rows)
+
+        naive = self.store.all_time_low("w")
+        self.assertEqual(naive.price_cents, 36000)
+
+        excluded = implausible_prices_in_store(self.store, "w", ROUTE, FareGuard())
+        self.assertIn(36000, excluded)
+        self.assertIn(36700, excluded)
+        low = self.store.all_time_low("w", exclude_prices=set(excluded))
+        self.assertEqual(low.price_cents, 43300)
+        self.assertEqual(low.departure_date, "2027-01-18")
+
+        recent = self.store.recent_low("w", 400, exclude_prices=set(excluded))
+        self.assertEqual(recent.price_cents, 43300)
+        naive_recent = self.store.recent_low("w", 400)
+        self.assertEqual(naive_recent.price_cents, 36000)
+
+        # The quarantine table records a refusal with its rule and detail.
+        verdict = screen(rows, ROUTE, FareGuard())
+        self.assertTrue(verdict.rejected)
+        self.store.record_quarantine(
+            "w", "2027-01-01T00:00:00+00:00", verdict.rejected, "2027-01-01T00:00:00+00:00"
+        )
+        quar = self.store.quarantine("w")
+        self.assertTrue(quar)
+        self.assertIn(36000, {row["price_cents"] for row in quar})
+        self.assertTrue(all(row["detail"] for row in quar))
+
+    def test_implausible_prices_leaves_real_blocks_alone(self):
+        # A genuine far-out flat United block (consistent 695-min non-stop) is
+        # NOT flagged, even at one byte-identical price across many days.
+        rows = [
+            _pt(day, 0, "UA", 1369, 695, self.cap)
+            for day in ("2027-01-29", "2027-01-30", "2027-01-31",
+                        "2027-02-01", "2027-02-02")
+        ]
+        excluded = implausible_prices(rows, ROUTE, FareGuard())
+        self.assertEqual(excluded, {})
 
 
 # --- watch model ------------------------------------------------------------

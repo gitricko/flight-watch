@@ -62,7 +62,8 @@ flightwatch/            the package
   watch.py              watch model + config parsing (YAML subset / JSON)
   prices.py             PricePoint - the one value every layer passes around
   fetch.py              fetch(watch) -> PricePoint[]  +  canary_fetch
-  store.py              append-only SQLite price history
+  fareguard.py          the fare guard: refuse placeholder fares, quarantine them
+  store.py              append-only SQLite price history + quarantine table
   alerts.py             alert engine + the two delivery channels
   cli.py                poll / canary / smoke / summary / alerts / clear / check
   poll-loop.sh          the shipped 6h poll loop
@@ -159,6 +160,101 @@ currency units; the fetch layer converts on the way in). Nothing is ever
 rewritten: "cheapest ever" and "% below recent low" are plain queries over
 the history. Stdlib `sqlite3` only - no new runtime dependency.
 
+Schema v2 adds the `quarantined_fares` table (the fare guard's audit trail,
+see below); a v1 store is migrated in place by `CREATE TABLE IF NOT EXISTS`.
+
+## Fare guard
+
+Google Flights does not carry real inventory for every far-future day it
+quotes. The observed failure (FRA→SFO, January 2027): 15 consecutive days
+(2027-01-14, -15, and -19 through -31) all carrying the SAME flat price to
+the cent (EUR 360.00, TAP Air Portugal, one stop, the Lisbon connection
+padded to about 14 hours), while the surrounding days on the very same routing
+quote EUR 433-600 with a normal 85-115 minute Lisbon connection. The
+fetch layer stored it verbatim, and the placeholder became a `NEW ALL-TIME
+LOW` alert - the captain was paged with a price that cannot be booked.
+
+`flightwatch/fareguard.py` therefore sits **between fetch and store**: a
+candidate fare that carries the placeholder signature is refused before it is
+ever stored, so it can never become an all-time low or page the captain.
+Nothing vanishes silently - every refusal lands in the store's
+`quarantined_fares` table with the rule and the reason, the poll prints a
+`fare guard:` line, and the summary headlines what was held back.
+
+### The two rules
+
+**Rule 1 - far-out flat price run (the only reliable signature).** A
+byte-identical price - one carrier at one stop count - quoted on at least
+`min_flat_run_days` DISTINCT departure days, each at least `far_future_days`
+after **its own capture date**, is the flat-far-future block Google prints
+for days it has not loaded inventory for. This is what catches the 15-day
+EUR 360 TAP block.
+
+**Rule 2 - corroboration required.** The flat run alone is NOT enough to
+refuse: it must also carry an independent placeholder tell on its
+itineraries - either an **impossible duration** (a row below the route's
+minimum plausible duration, derived from the route's great-circle distance or
+from `min_duration_minutes` when set) or **inconsistent durations** (the
+block's rows disagree about duration by more than the documented spread
+while the price is byte-identical). If the flat run has no such tell it is
+LEFT ALONE: a real far-out itinerary can legitimately hold one price across
+many days - the byte-identical EUR 1369 United non-stop block (consistent
+695-min durations) is real and survives the guard.
+
+**Rule 3 - connection and duration are corroborating detail ONLY.** Neither
+connection length, duration, nor "the fare is too cheap" ever refuses a fare
+on its own: a long layover is completely normal on a cheap fare - the
+captain-verified EUR 493 TAP fare carries a 13h40m Lisbon connection, and
+the EUR 877 / EUR 970 near-term fares both survive the guard. This is what
+the previous guard attempt got wrong, and why this module has no
+per-fare duration or layover rule at all.
+
+**Sibling-price band (documented extension of Rules 1+2).** A placeholder
+block does not always hold to the cent on every one of its days: the
+observed EUR 360 block also quoted EUR 367 on one day, all on the SAME TAP
+1-stop itinerary shape. If only the byte-identical price were excluded from
+the reads, that EUR 367 sibling would survive and become the new all-time
+low - exactly the defect the previous attempt shipped. So when a family
+(carrier + stop count) carries the placeholder signature, every far-out
+price in that family up to `max_flat_spread`% above the dominant price joins
+the exclusion set. The default **20** catches the observed 367 (360 x 1.20
+= 432), while the genuine EUR 1369 United non-stop block - whose prices vary
+1369..1983 and which carries no duration tell - stays out of the band.
+
+**Rule 4 - legacy rows are ignored at read time.** Rows captured before the
+guard existed are never rewritten (the store is append-only). Instead the
+reads the captain sees - all-time low, recent low, cheapest upcoming, and
+the alert engine's baselines - are quarantine-aware: the guard's signature
+test is re-applied to the stored history and the excluded prices are dropped
+from the query, so the legacy EUR 360 rows stop setting the all-time low.
+
+### The config
+
+Optional under `fare_guard:` in a watch file; every key defaults to the
+module default when absent or `0`, so existing watches keep working
+untouched.
+
+| key | default | meaning |
+| --- | --- | --- |
+| `min_flat_run_days` | `5` | distinct far-out days at one byte-identical price that make the placeholder run (sits above the longest genuine far-out run observed; far below the 15-day placeholder run) |
+| `far_future_days` | `30` | days after a row's own capture date before a flat run counts as the far-future signature (the captain-verified real fares were quoted 1-15 days out; the placeholder block starts at 45) |
+| `max_flat_spread` | `20` | sibling-price band: up to this percent above the dominant price joins the exclusion set when the family is a placeholder (360 -> 432 catches the observed 367 sibling) |
+| `min_duration_minutes` | `0` | explicit duration floor for Rule 2's impossible-duration tell; `0` derives it from the route's great-circle distance |
+
+Tuning is per watch, so a later Singapore watch with genuinely long
+connections keeps its own numbers without touching FRA→SFO. Every threshold
+is validated as a non-negative integer at load time.
+
+### The bias
+
+An omitted fare is safe (the next poll re-checks it); a false all-time low is
+the dangerous outcome (it pages the captain with a lie). The corroboration
+requirement and the run-length threshold are what keep that bias from
+swallowing a real fare; `min_flat_run_days` and `far_future_days` are tuned
+to sit between the confirmed-real evidence (EUR 493/523/877/970 near-term,
+EUR 1369/1648 far-out United blocks) and the confirmed placeholder (the
+15-day EUR 360 TAP block).
+
 ## Alerts and delivery
 
 The alert engine (per watch #1): notify when the captured price is a
@@ -240,7 +336,7 @@ data directory (outside this repo).
 
 ## Out of scope (MVP)
 
-The 2nd watch (available now as config), multi-watch fan-out, a web
+The 2nd watch (available now as config), multi-watch fan-out, and a web
 dashboard (a separate later task), booking/booking-automation - the tool
-monitors and alerts, it never books - and the fare guard that filters fake
-placeholder fares (that guard lands separately, after this PR).
+monitors and alerts, it never books. (The fare guard that filters placeholder
+fares ships with this PR; see "Fare guard" above.)

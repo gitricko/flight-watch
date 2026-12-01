@@ -87,6 +87,17 @@ return_after: ""
 return_before: ""
 passengers: 1
 
+# The fare guard: refuses Google's placeholder fares (the byte-identical flat
+# far-out price block) before they reach the store. Defaults documented in
+# README.md, "Fare guard"; every key is optional - 0 means the module default.
+# Duration and connection length are corroborating evidence ONLY: a cheap fare
+# with a long layover is always accepted on its own merits.
+fare_guard:
+  min_flat_run_days: 5
+  far_future_days: 30
+  max_flat_spread: 20
+  min_duration_minutes: 0
+
 notes: >-
   Cheapest fare found, FRA -> SFO, one-way. Flexible start date, minimum stay
   1 week, at most 1 stop, non-stop preferred. Scan indefinitely on a 6h cadence.

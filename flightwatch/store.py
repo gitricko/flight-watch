@@ -14,9 +14,10 @@ import sqlite3
 from pathlib import Path
 from typing import Iterable
 
+from .fareguard import FareGuard, implausible_prices as _implausible_prices
 from .prices import PricePoint
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # Rows shown in the monitor summary's "cheapest upcoming" table.
 SUMMARY_TABLE_ROWS = 12
@@ -81,6 +82,29 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 CREATE INDEX IF NOT EXISTS ix_alerts_watch_open
     ON alerts (watch_id, cleared_at, raised_at);
+
+-- The fare guard's quarantine: a candidate fare refused as a placeholder lands
+-- here, with the rule that fired and why, instead of being silently dropped.
+-- It is deliberately NOT a price_points row, so a quarantined fare can never
+-- be read back as an all-time low, and the captain can audit what the guard
+-- threw away. Schema v2 adds this table; a v1 store is opened and migrated by
+-- the CREATE TABLE IF NOT EXISTS below.
+CREATE TABLE IF NOT EXISTS quarantined_fares (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    watch_id       TEXT    NOT NULL,
+    quarantined_at TEXT    NOT NULL,
+    departure_date TEXT    NOT NULL,
+    stop_count     INTEGER NOT NULL,
+    cabin          TEXT    NOT NULL,
+    price_cents    INTEGER NOT NULL,
+    currency       TEXT    NOT NULL,
+    carrier        TEXT    NOT NULL DEFAULT '',
+    rule           TEXT    NOT NULL DEFAULT '',
+    detail         TEXT    NOT NULL DEFAULT '',
+    captured_at    TEXT    NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_quarantine_watch
+    ON quarantined_fares (watch_id, quarantined_at);
 """
 
 
@@ -197,6 +221,61 @@ class Store:
         self.conn.commit()
         return int(cur.lastrowid or 0)
 
+    # --- writes: quarantine -------------------------------------------------
+
+    def record_quarantine(
+        self,
+        watch_id: str,
+        quarantined_at: str,
+        rejections: Iterable,
+        captured_at: str = "",
+    ) -> int:
+        """Record the fare guard's refusals for one poll.
+
+        Quarantine rows are the guard's loud, auditable trail: a fare refused
+        as a placeholder lands here with the rule and the reason, instead of
+        vanishing. They are NOT price_points, so a quarantined fare can never
+        be read back as an all-time low.
+        """
+        rows = [
+            (
+                watch_id,
+                quarantined_at,
+                rejection.departure_date,
+                rejection.stop_count,
+                rejection.cabin,
+                rejection.price_cents,
+                rejection.currency,
+                getattr(rejection, "carrier", ""),
+                rejection.rule,
+                rejection.detail,
+                captured_at,
+            )
+            for rejection in rejections
+        ]
+        if not rows:
+            return 0
+        try:
+            self.conn.executemany(
+                "INSERT INTO quarantined_fares (watch_id, quarantined_at,"
+                " departure_date, stop_count, cabin, price_cents, currency,"
+                " carrier, rule, detail, captured_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+            self.conn.commit()
+        except sqlite3.Error as exc:
+            raise StoreError(f"cannot record quarantine: {exc}") from exc
+        return len(rows)
+
+    def quarantine(self, watch_id: str, limit: int = 20) -> list[sqlite3.Row]:
+        """The most recent quarantined fares for one watch, newest first."""
+        return self.conn.execute(
+            "SELECT * FROM quarantined_fares WHERE watch_id = ? "
+            "ORDER BY id DESC LIMIT ?",
+            (watch_id, limit),
+        ).fetchall()
+
     # --- reads ---------------------------------------------------------------
 
     def points_for_watch(self, watch_id: str) -> list[PricePoint]:
@@ -219,17 +298,36 @@ class Store:
         return PricePoint.from_row(row) if row else None
 
     def all_time_low(
-        self, watch_id: str, cabin: str | None = None, stop_count: int | None = None
+        self,
+        watch_id: str,
+        cabin: str | None = None,
+        stop_count: int | None = None,
+        exclude_prices: Iterable[int] | None = None,
+        origin: str = "",
+        destination: str = "",
+        guard: FareGuard | None = None,
     ) -> PricePoint | None:
         """The cheapest fare ever stored for this watch.
 
         `captured_at` only breaks exact ties, so the answer is stable and
         deterministic: the same cheapest fare keeps its first-seen capture time
         instead of a poll re-reading it as "newly captured".
+
+        Quarantine-aware (the fare guard's Rule 4): legacy placeholder rows
+        captured before the guard existed are still in the append-only history,
+        so a caller can either name the excluded prices itself (`exclude_prices`)
+        or pass the watch's `origin`/`destination` and let this query re-apply
+        the guard's own signature test to the stored rows - which is what stops
+        the old EUR 360 block from ever being quoted as the all-time low.
         """
-        sql = (
-            "SELECT * FROM price_points WHERE watch_id = ?"
-        )
+        excluded: set[int] = {int(p) for p in (exclude_prices or ())}
+        if not excluded and origin and destination:
+            excluded = set(
+                implausible_prices_in_store(
+                    self, watch_id, (origin, destination), guard
+                )
+            )
+        sql = "SELECT * FROM price_points WHERE watch_id = ?"
         args: list = [watch_id]
         if cabin is not None:
             sql += " AND cabin = ?"
@@ -237,26 +335,42 @@ class Store:
         if stop_count is not None:
             sql += " AND stop_count = ?"
             args.append(stop_count)
+        if excluded:
+            sql += " AND price_cents NOT IN (%s)" % ",".join("?" * len(excluded))
+            args += sorted(excluded)
         sql += " ORDER BY price_cents ASC, captured_at ASC LIMIT 1"
         row = self.conn.execute(sql, args).fetchone()
         return PricePoint.from_row(row) if row else None
 
     def recent_low(
-        self, watch_id: str, window_days: int, cabin: str | None = None
+        self,
+        watch_id: str,
+        window_days: int,
+        cabin: str | None = None,
+        exclude_prices: Iterable[int] | None = None,
     ) -> PricePoint | None:
         """The cheapest fare captured in the last `window_days` days.
 
         The window runs on `captured_at`, not departure date, so it means
         "what did we actually observe recently" - the denominator a "drop below
-        the recent low" alert is measured against.
+        the recent low" alert is measured against. `exclude_prices` (the fare
+        guard's Rule 4) drops placeholder prices so the denominator is a real
+        fare, not a legacy placeholder row.
         """
-        row = self.conn.execute(
+        sql = (
             "SELECT * FROM price_points "
             "WHERE watch_id = ? AND captured_at >= datetime('now', ?)"
             + (" AND cabin = ?" if cabin is not None else "")
-            + " ORDER BY price_cents ASC, captured_at ASC LIMIT 1",
-            ([watch_id, f"-{int(window_days)} days"] + ([cabin] if cabin else [])),
-        ).fetchone()
+        )
+        args: list = [watch_id, f"-{int(window_days)} days"]
+        if cabin is not None:
+            args.append(cabin)
+        if exclude_prices:
+            excluded = sorted({int(p) for p in exclude_prices})
+            sql += " AND price_cents NOT IN (%s)" % ",".join("?" * len(excluded))
+            args += excluded
+        sql += " ORDER BY price_cents ASC, captured_at ASC LIMIT 1"
+        row = self.conn.execute(sql, args).fetchone()
         return PricePoint.from_row(row) if row else None
 
     def cheapest_upcoming(
@@ -265,8 +379,13 @@ class Store:
         cabin: str | None = None,
         max_stops: int | None = None,
         limit: int = SUMMARY_TABLE_ROWS,
+        exclude_prices: Iterable[int] | None = None,
     ) -> list[PricePoint]:
-        """The cheapest fares held for upcoming departure days (one per day)."""
+        """The cheapest fares held for upcoming departure days (one per day).
+
+        `exclude_prices` (the fare guard's Rule 4) drops placeholder prices so
+        the table the captain reads is built over bookable fares only.
+        """
         sql = (
             "SELECT p.* FROM price_points p "
             "JOIN (SELECT watch_id, departure_date, stop_count, cabin,"
@@ -285,6 +404,10 @@ class Store:
         if max_stops is not None:
             sql += " AND p.stop_count <= ?"
             args.append(max_stops)
+        if exclude_prices:
+            excluded = sorted({int(p) for p in exclude_prices})
+            sql += " AND p.price_cents NOT IN (%s)" % ",".join("?" * len(excluded))
+            args += excluded
         # Ordered by fare, then by date, so the rows are genuinely the cheapest
         # upcoming fares; the low-priced flat stretches Google returns for far-
         # future dates cannot fill the table.
@@ -338,7 +461,32 @@ class Store:
                 "SELECT COUNT(*) FROM alerts WHERE watch_id = ? AND cleared_at = ''",
                 (watch_id,),
             ),
+            "quarantined": one(
+                "SELECT COUNT(*) FROM quarantined_fares WHERE watch_id = ?",
+                (watch_id,),
+            ),
         }
+
+
+# --- quarantine-aware reads (fare guard Rule 4) ------------------------------
+
+
+def implausible_prices_in_store(
+    store: "Store",
+    watch_id: str,
+    route: tuple[str, str],
+    guard: FareGuard | None = None,
+) -> dict[int, str]:
+    """The placeholder prices in this watch's STORED history, with reasons.
+
+    The fare guard runs at the fetch/store boundary, so new placeholder rows
+    are quarantined before they ever reach `price_points`. Rows captured before
+    the guard existed are still there, though - the history is append-only and
+    is never rewritten - so any read that quotes a "low" re-applies the guard's
+    own signature test to the stored rows first. Returns {price_cents: reason};
+    a price absent from the result is plausible.
+    """
+    return _implausible_prices(store.points_for_watch(watch_id), route, guard)
 
 
 # --- schema check ------------------------------------------------------------
@@ -360,7 +508,7 @@ def check_schema(path: str | Path) -> list[str]:
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             ).fetchall()
         }
-        for table in ("price_points", "meta", "poll_runs", "alerts"):
+        for table in ("price_points", "meta", "poll_runs", "alerts", "quarantined_fares"):
             if table not in tables:
                 problems.append(f"missing table: {table}")
         cols = {

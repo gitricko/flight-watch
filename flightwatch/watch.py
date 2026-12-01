@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .fareguard import FareGuard as FareGuardConfig
+
 WATCH_SCHEMA_VERSION = 1
 
 # Cabin classes, cheapest first. `any` lets a watch span several.
@@ -227,6 +229,10 @@ class Watch:
     return_before: str = ""
     passengers: int = 1
     notes: str = ""
+    # The fare guard: thresholds for refusing Google's placeholder fares
+    # before they are stored. Zero means 'use the module default', so a watch
+    # that does not set any of them keeps the documented defaults.
+    fare_guard: FareGuardConfig = field(default_factory=FareGuardConfig)
 
     def validate(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", self.watch_id):
@@ -278,6 +284,10 @@ class Watch:
             raise WatchError("interval_hours must be >= 1")
         if self.passengers < 1 or self.passengers > 9:
             raise WatchError("passengers must be in [1, 9]")
+        try:
+            self.fare_guard.validate()
+        except ValueError as exc:
+            raise WatchError(str(exc)) from exc
         if not self.currency:
             raise WatchError("currency must be set (defaulted from origin)")
         if len(self.currency) != 3 or not self.currency.isalpha():
@@ -334,6 +344,12 @@ class Watch:
             "return_before": self.return_before,
             "passengers": self.passengers,
             "notes": self.notes,
+            "fare_guard": {
+                "min_flat_run_days": self.fare_guard.min_flat_run_days,
+                "far_future_days": self.fare_guard.far_future_days,
+                "max_flat_spread": self.fare_guard.max_flat_spread,
+                "min_duration_minutes": self.fare_guard.min_duration_minutes,
+            },
         }
 
     @classmethod
@@ -456,9 +472,29 @@ class Watch:
             return_before=_as_str(data.get("return_before", ""), "return_before"),
             passengers=_as_int(data.get("passengers", 1), "passengers"),
             notes=_as_str(data.get("notes", ""), "notes"),
+            fare_guard=_fare_guard_from_dict(data.get("fare_guard")),
         )
         watch.validate()
         return watch
+
+
+def _fare_guard_from_dict(value: Any) -> FareGuardConfig:
+    """Parse the optional `fare_guard` mapping; absent means all module defaults."""
+    mapping = _as_mapping(value, "fare_guard") if value is not None else {}
+    return FareGuardConfig(
+        min_flat_run_days=_as_int(
+            mapping.get("min_flat_run_days", 0), "fare_guard.min_flat_run_days"
+        ),
+        far_future_days=_as_int(
+            mapping.get("far_future_days", 0), "fare_guard.far_future_days"
+        ),
+        max_flat_spread=_as_int(
+            mapping.get("max_flat_spread", 0), "fare_guard.max_flat_spread"
+        ),
+        min_duration_minutes=_as_int(
+            mapping.get("min_duration_minutes", 0), "fare_guard.min_duration_minutes"
+        ),
+    )
 
 
 _TOP_KEYS = {
@@ -485,6 +521,7 @@ _TOP_KEYS = {
     "return_before",
     "passengers",
     "notes",
+    "fare_guard",
 }
 
 
