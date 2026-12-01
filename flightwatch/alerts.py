@@ -146,6 +146,13 @@ def evaluate(
     (`drop_below_recent_low`), and an open alert for the same (rule, day,
     cabin) suppresses the duplicate - the reminder repeats through the open
     captain-hold instead of minting new records.
+
+    Quarantine-aware (the fare guard's Rule 4): the store's legacy rows can
+    still hold placeholder prices captured before the guard existed, so the
+    baseline the alert is measured against and the recent-low denominator are
+    re-screened against the guard's signature test and the placeholder prices
+    are dropped - a placeholder can never be the "prior low" a new alert is
+    compared to.
     """
     rule: AlertRule = watch.alert
     if not points:
@@ -153,6 +160,7 @@ def evaluate(
     cabins = set(watch.cabins)
     if poll_start is None:
         poll_start = min(p.captured_at for p in points)
+    excluded_prices = _excluded_prices(store, watch)
     open_keys = {
         (
             str(r["rule"]),
@@ -195,10 +203,12 @@ def evaluate(
         if point.cabin not in cabins:
             continue
         prior_low = _low_before(
-            store, watch.watch_id, point.cabin, point.stop_count, poll_start
+            store, watch.watch_id, point.cabin, point.stop_count, poll_start,
+            excluded_prices,
         )
         recent = store.recent_low(
-            watch.watch_id, rule.recent_window_days, cabin=point.cabin
+            watch.watch_id, rule.recent_window_days, cabin=point.cabin,
+            exclude_prices=excluded_prices,
         )
 
         should_raise = False
@@ -262,23 +272,48 @@ def _low_before(
     cabin: str,
     stop_count: int,
     before_captured_at: str,
+    excluded_prices: set | None = None,
 ) -> PricePoint | None:
     """The cheapest fare captured strictly before this poll's window.
 
     The comparison baseline is what the store knew BEFORE the poll under test:
     rows captured since `before_captured_at` belong to the poll itself and must
     not count as "prior", or a re-poll would read its own earlier capture as a
-    new low forever.
+    new low. `excluded_prices` are the guard's placeholder prices, dropped so
+    a legacy placeholder row is never the baseline a real fare is compared to.
     """
-    rows = store.conn.execute(
+    sql = (
         "SELECT * FROM price_points WHERE watch_id = ? AND cabin = ? "
         "AND stop_count = ? AND captured_at < ? "
-        "ORDER BY price_cents ASC, captured_at ASC LIMIT 1",
-        (watch_id, cabin, stop_count, before_captured_at),
-    ).fetchall()
+    )
+    args: list = [watch_id, cabin, stop_count, before_captured_at]
+    if excluded_prices:
+        excluded = sorted(excluded_prices)
+        sql += " AND price_cents NOT IN (%s)" % ",".join("?" * len(excluded))
+        args += excluded
+    sql += " ORDER BY price_cents ASC, captured_at ASC LIMIT 1"
+    rows = store.conn.execute(sql, args).fetchall()
     from .prices import PricePoint as _PP
 
     return _PP.from_row(rows[0]) if rows else None
+
+
+def _excluded_prices(store: Store, watch: Watch) -> set:
+    """The placeholder prices in this watch's stored history, re-screened now.
+
+    Re-applies the fare guard's own signature test to the rows already stored
+    (Rule 4), so legacy placeholder rows captured before the guard existed are
+    excluded from every low the alert engine quotes. An empty set - the normal
+    case - means nothing is excluded and the reads are exactly as before.
+    """
+    from .fareguard import implausible_prices
+
+    excluded = implausible_prices(
+        store.points_for_watch(watch.watch_id),
+        (watch.origin, watch.destination),
+        watch.fare_guard,
+    )
+    return set(excluded)
 
 
 # --- delivery ----------------------------------------------------------------

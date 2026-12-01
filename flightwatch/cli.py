@@ -29,6 +29,7 @@ from .alerts import (
     now_iso,
     record_and_deliver,
 )
+from .fareguard import implausible_prices, quarantine_line, screen
 from .fetch import DEFAULT_TIMEOUT_SECONDS, FetchError, NoFaresError, canary_fetch, fetch
 from .prices import PricePoint
 from .store import Store, StoreError
@@ -92,9 +93,29 @@ def cmd_poll(args: argparse.Namespace) -> int:
             fetched = []
             errors.append(f"fetch: {exc}")
 
-    appended = store.append_points(fetched) if fetched else 0
+    # The fare guard sits at the fetch/store boundary: a candidate that carries
+    # the placeholder signature (Rule 1) and its corroborating tell (Rule 2)
+    # is refused before it is ever stored, so it can never become an
+    # all-time low or page the captain. Every refusal is quarantined loudly.
+    accepted: list[PricePoint] = []
+    quarantined = 0
+    if fetched:
+        verdict = screen(fetched, (watch.origin, watch.destination), watch.fare_guard)
+        accepted = list(verdict.accepted)
+        if verdict.rejected:
+            quarantined = store.record_quarantine(
+                watch.watch_id, now_iso(), verdict.rejected, now_iso()
+            )
+            line = quarantine_line(verdict)
+            if line:
+                print(f"  {line}", file=sys.stderr)
+                errors.append(
+                    f"fare guard held {len(verdict.rejected)} fare(s) in quarantine"
+                )
 
-    evaluated = evaluate(watch, store, fetched, now_iso()) if fetched else []
+    appended = store.append_points(accepted) if accepted else 0
+
+    evaluated = evaluate(watch, store, accepted, now_iso()) if accepted else []
     delivered = record_and_deliver(
         watch, store, evaluated, dry_run=args.no_deliver
     ) if evaluated else []
@@ -118,8 +139,9 @@ def cmd_poll(args: argparse.Namespace) -> int:
 
     counts = store.counts(watch.watch_id)
     print(
-        f"poll {watch.watch_id}: days={len({p.departure_date for p in fetched})} "
-        f"points={appended} canary={'ok' if canary_ok else 'FAILED'} "
+        f"poll {watch.watch_id}: days={len({p.departure_date for p in accepted})} "
+        f"points={appended} quarantined={quarantined} "
+        f"canary={'ok' if canary_ok else 'FAILED'} "
         f"alerts={len(delivered)} stored_total={counts['points']} "
         f"open_alerts={counts['open_alerts']}"
     )
@@ -187,20 +209,31 @@ def cmd_smoke(args: argparse.Namespace) -> int:
         print(f"smoke FAILED: {exc}", file=sys.stderr)
         store.close()
         return 3
-    appended = store.append_points(points)
-    evaluated = evaluate(watch, store, points, now_iso())
+    # The fare guard runs on the smoke path too: a placeholder quote must not
+    # be stored on the captain's evidence run either.
+    verdict = screen(points, (watch.origin, watch.destination), watch.fare_guard)
+    accepted = list(verdict.accepted)
+    quarantined = (
+        store.record_quarantine(watch.watch_id, now_iso(), verdict.rejected, now_iso())
+        if verdict.rejected
+        else 0
+    )
+    appended = store.append_points(accepted)
+    evaluated = evaluate(watch, store, accepted, now_iso())
     finished = now_iso()
     evidence = {
         "watch": watch.watch_id,
         "started_at": started,
         "finished_at": finished,
         "days_requested": args.days,
-        "days_with_fares": len({p.departure_date for p in points}),
+        "days_with_fares": len({p.departure_date for p in accepted}),
         "days_without_fares": empty_days,
         "points_appended": appended,
+        "quarantined": quarantined,
+        "quarantined_fares": [r.to_dict() for r in verdict.rejected],
         "fatest_days": [
             p.to_dict()
-            for p in sorted(points, key=lambda p: p.price_cents)[: args.top]
+            for p in sorted(accepted, key=lambda p: p.price_cents)[: args.top]
         ],
         "alerts": [a.to_dict() for a in evaluated],
         "captured_at": finished,
@@ -211,8 +244,13 @@ def cmd_smoke(args: argparse.Namespace) -> int:
         out.write_text(json.dumps(evidence, indent=2), encoding="utf-8")
     print(json.dumps(evidence, indent=2))
     print(f"smoke evidence written to {out}" if out else "smoke evidence (stdout only)")
+    if quarantined:
+        print(
+            f"  fare guard: {quarantined} fare(s) quarantined as placeholder "
+            f"(not stored, cannot be an all-time low)"
+        )
     store.close()
-    return 0 if points else 3
+    return 0 if accepted else 3
 
 
 # --- summary / alerts / clear ------------------------------------------------
@@ -234,12 +272,25 @@ def cmd_summary(args: argparse.Namespace) -> int:
 
 def render_summary(watch: Watch, store: Store) -> str:
     counts = store.counts(watch.watch_id)
-    upcoming = store.cheapest_upcoming(
-        watch.watch_id, max_stops=watch.stop_policy.max_stops
+    # Rule 4: the summary's lows and the cheapest-upcoming table are quoted over
+    # bookable fares only - placeholder prices already quarantined (legacy rows
+    # included) are dropped, so the monitor never headlines an unbookable fare.
+    excluded = implausible_prices(
+        store.points_for_watch(watch.watch_id),
+        (watch.origin, watch.destination),
+        watch.fare_guard,
     )
-    low = store.all_time_low(watch.watch_id)
+    upcoming = store.cheapest_upcoming(
+        watch.watch_id, max_stops=watch.stop_policy.max_stops,
+        exclude_prices=excluded,
+    )
+    low = store.all_time_low(
+        watch.watch_id, exclude_prices=excluded,
+    )
     open_rows = store.open_alerts(watch.watch_id)
-    recent = store.recent_low(watch.watch_id, watch.alert.recent_window_days)
+    recent = store.recent_low(
+        watch.watch_id, watch.alert.recent_window_days, exclude_prices=excluded,
+    )
     lines = [
         f"# flightwatch summary - {watch.watch_id}",
         "",
@@ -266,7 +317,12 @@ def render_summary(watch: Watch, store: Store) -> str:
         "",
         "## state",
         "",
-        f"stored points:     {counts['points']} over {counts['distinct_days']} departure day(s)",
+        f"stored points:     {counts['points']} over {counts['distinct_days']} departure day(s)"
+        + (
+            f", {counts['quarantined']} quarantined"
+            if counts["quarantined"]
+            else ""
+        ),
         f"all-time low:      "
         + (
             f"{low.price_cents / 100:.2f} {low.currency} on {low.departure_date} "
@@ -283,6 +339,25 @@ def render_summary(watch: Watch, store: Store) -> str:
         f"open alerts:       {len(open_rows)}",
         "",
     ]
+    if excluded:
+        lines += ["## held back as implausible", ""]
+        for price, reason in sorted(excluded.items()):
+            lines.append(
+                f"- {price / 100:.2f} {watch.currency}: excluded from every low - "
+                f"{reason}"
+            )
+        rows = store.quarantine(watch.watch_id, limit=10)
+        if rows:
+            lines.append("")
+            lines.append("recently quarantined (newest first):")
+            for row in rows:
+                lines.append(
+                    f"- {row['quarantined_at']} {row['departure_date']} "
+                    f"{row['stop_count']}-stop {row['cabin']} "
+                    f"{row['price_cents'] / 100:.2f} {row['currency']}: "
+                    f"{row['rule']}"
+                )
+        lines.append("")
     if upcoming:
         lines += ["## cheapest upcoming", ""]
         lines.append("| departure | stops | cabin | fare | carrier | captured |")
