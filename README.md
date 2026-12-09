@@ -323,6 +323,10 @@ baseline), the fetch layer's per-day retry on a transient bad answer, and the
 Google payload parser against recorded fixtures in `tests/fixtures/` (trimmed to
 the `ds:1` payload each case needs).
 
+The recrawl command has its own offline tests in `tests/test_recrawl.py` and
+`tests/test_recrawl_history.py`, which use the same recorded fixtures and
+stubbed transports.
+
 Live smoke, by hand (not part of the loop):
 
 ```
@@ -333,6 +337,77 @@ python3 -m flightwatch.cli smoke --watch watches/fra-sfo.yaml --days 3 \
 It prints one day's real fares plus the JSON evidence; first run is recorded
 under `data/flightwatch-mvp-build/smoke-evidence.json` in the firstmate
 data directory (outside this repo).
+
+## Recrawl: dated price tracking for a saved trip
+
+The `recrawl` subcommand re-runs a saved trip's probe spec and writes a dated
+snapshot plus a running price history. It is designed for the captain's use
+case: track whether live flight prices drop or climb as departure approaches.
+
+### Quick start
+
+1. Create a JSON spec file (example at `tests/fixtures/recrawl-spec-example.json`):
+
+```json
+{
+  "origins": ["FRA", "MUC"],
+  "destination": "SFO",
+  "departure_date": "2026-12-15",
+  "return_date": "2026-12-22",
+  "cabin": "business",
+  "currency": "EUR",
+  "max_stops": 1,
+  "max_layover_min": 180,
+  "passengers": 3,
+  "out_dir": "/path/to/output/dir"
+}
+```
+
+2. Run the recrawl:
+
+```bash
+python3 -m flightwatch.cli recrawl --spec /path/to/spec.json
+```
+
+This writes two files to `out_dir`:
+- `report-YYYY-MM-DD.md` — the dated snapshot with a ranked table of all
+  itineraries matching the filters, plus direct-vs-1-stop callouts.
+- `price-history.md` — regenerated on every run from ALL dated reports present
+  (including an undated `report.md` as day 0). Shows per-itinerary price on
+  each dated day, day-over-day delta, cumulative delta vs day 0, and a verdict
+  (falling / flat / rising / volatile).
+
+3. Re-run on subsequent days to build the price history. Each run adds a new
+   `report-YYYY-MM-DD.md` and updates `price-history.md`.
+
+### Spec reference
+
+| key | required | meaning |
+| --- | --- | --- |
+| `origins` | yes | list of 3-letter origin airport codes |
+| `destination` | yes | 3-letter destination airport code |
+| `departure_date` | yes | YYYY-MM-DD, fixed departure date |
+| `return_date` | yes | YYYY-MM-DD, fixed return date |
+| `cabin` | yes | economy, premium_economy, business, first |
+| `currency` | yes | 3-letter ISO currency code |
+| `max_stops` | yes | 0, 1, or 2 |
+| `max_layover_min` | yes | maximum layover in minutes |
+| `passengers` | yes | 1-9 |
+| `out_dir` | yes | directory for report and history files |
+
+### How it works
+
+- The fixed-date URL building reuses the project's own URL builder by driving it
+  through a `Watch` whose window resolves to the spec's fixed dates (the
+  `min_stay_days` trick: a 1-day window with `min_stay_days` set to the exact
+  stay length).
+- One fetch per origin, with a polite sleep between origins.
+- Fare guard runs on every origin's results (placeholder fares are quarantined,
+  not stored).
+- Stable itinerary key for joining across days: (origin, stop-city-or-DIRECT,
+  marketing flight numbers).
+- The history file is derived, never hand-edited; missing days show as absent,
+  not zero.
 
 ## Out of scope (MVP)
 
