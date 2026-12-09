@@ -1,0 +1,12 @@
+{
+  "origins": ["FRA", "MUC"],
+  "destination": "SFO",
+  "departure_date": "2026-12-15",
+  "return_date": "2026-12-22",
+  "cabin": "business",
+  "currency": "EUR",
+  "max_stops": 1,
+  "max_layover_min": 180,
+  "passengers": 3,
+  "out_dir": "/tmp/flightwatch-recrawl-test"
+}

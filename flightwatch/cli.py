@@ -32,6 +32,7 @@ from .alerts import (
 from .fareguard import implausible_prices, quarantine_line, screen
 from .fetch import DEFAULT_TIMEOUT_SECONDS, FetchError, NoFaresError, canary_fetch, fetch
 from .prices import PricePoint
+from .recrawl import cmd_recrawl, RecrawlSpec
 from .store import Store, StoreError
 from .watch import Watch, WatchError, dump_watch, load_watch
 
@@ -580,6 +581,11 @@ def build_parser() -> argparse.ArgumentParser:
     show = sub.add_parser("show", help="print the normalised watch config")
     add_common(show, DEFAULT_STORE)
     show.set_defaults(func=cmd_show)
+
+    recrawl = sub.add_parser("recrawl", help="re-run a saved trip spec and write dated report + price history")
+    recrawl.add_argument("--spec", required=True, help="JSON spec file for the saved trip")
+    recrawl.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
+    recrawl.set_defaults(func=cmd_recrawl)
 
     return parser
 
