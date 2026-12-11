@@ -147,7 +147,20 @@ class _FetchHarness:
 
     def run(self):
         points = fetch_day(self.watch, self.spec.departure_date, transport=self.transport, timeout=5)
-        return _extract_itineraries(points, self.spec, self.watch)
+        itineraries, filtered, unverified = _extract_itineraries(points, self.spec, self.watch)
+        self.unverified = unverified
+        return itineraries, filtered
+
+    def _counting_run(self, html):
+        """The same pipeline cmd_recrawl runs per origin, including the
+        fare guard screen, so the 'lacked return verification' count is
+        exercised end-to-end."""
+        from flightwatch.fareguard import FareGuard, screen
+        points = fetch_day(self.watch, self.spec.departure_date, transport=lambda url, timeout: html, timeout=5)
+        verdict = screen(points, (self.spec.origins[0], self.spec.destination), FareGuard())
+        _itineraries, _filtered, unverified = _extract_itineraries(
+            list(verdict.accepted), self.spec, self.watch)
+        return unverified
 
 
 class ReturnLegVerifyTests(unittest.TestCase):
@@ -160,6 +173,79 @@ class ReturnLegVerifyTests(unittest.TestCase):
         self.assertEqual(itineraries, [], "unverifiable return is never bookable")
         self.assertEqual(len(filtered), 1)
         self.assertIn("return leg not present", filtered[0].reason)
+
+    def test_missing_return_date_on_first_leg_is_rejected(self):
+        # A return leg with endpoints and clocks but no [YYYY, MM, DD] array:
+        # the return date cannot be proven, so the price must be rejected,
+        # never presented as bookable.
+        out, _ = _roundtrip_legs()
+        ret_leg, _ = _leg("SFO", "FRA", (2027, 1, 8), (14, 0), (8, 5), 605, "LH", "401")
+        stripped = [x for x in ret_leg if not (
+            isinstance(x, list) and len(x) == 3
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in x)
+        )]  # remove the [YYYY, MM, DD] arrays: the leg carries clocks but no date
+        html = _html_payload([_itinerary_record(out + [(stripped, [])], 4166)])
+        itineraries, filtered = _FetchHarness(html).run()
+        self.assertEqual(itineraries, [], "an undated return leg is never bookable")
+        self.assertEqual(len(filtered), 1)
+        self.assertIn("carries no date", filtered[0].reason)
+
+    def test_counting_path_excludes_spec_violation_but_includes_unverifiable(self):
+        out, _ = _roundtrip_legs()
+        # A return that violates the spec (wrong date) exists but is
+        # verifiable: it must NOT count as lacking return verification.
+        wrong_day = _leg("SFO", "FRA", (2027, 1, 9), (14, 0), (8, 5), 605, "LH", "401")
+        harness = _FetchHarness(_html_payload([_itinerary_record(out + [wrong_day], 4166)]))
+        self.assertEqual(harness._counting_run(harness.html), 0)
+
+        # An unverifiable return (absent legs) DOES count.
+        html_absent = _html_payload([_itinerary_record(out, 4166)])
+        self.assertEqual(harness._counting_run(html_absent), 1)
+
+        # An unparseable record: no fabricated flight numbers in the filter
+        # line, an honest reason, and counted as lacking return verification.
+        # A record shaped enough to parse as a priced itinerary but whose
+        # legs cannot be re-parsed: no fabricated flight numbers in the
+        # filter line, an honest reason, and counted as lacking return
+        # verification.
+        pair = [[None, 4166], "tok9"]
+        junk = [
+            "multi", [], None, "FRA", "FRA Airport", "SFO Airport", "SFO",
+            None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None,
+            None, None, None,
+            pair,
+        ]
+        html_junk = _html_payload([[junk, pair]])
+        itineraries, filtered = _FetchHarness(html_junk).run()
+        self.assertEqual(itineraries, [])
+        self.assertEqual(len(filtered), 1)
+        self.assertIn("return leg not present", filtered[0].reason)
+        self.assertNotIn("XX", filtered[0].description)
+        self.assertEqual(harness._counting_run(html_junk), 1)
+
+    def test_outbound_only_1stop_record_reaches_verification_with_honest_return_date(self):
+        # The live round-trip initial-query shape: a 1-stop outbound record
+        # (FRA-LIS-SFO) with no return legs. The fetch layer must NOT echo
+        # the last leg's date as the return date; the price must survive
+        # fetch_day and be rejected by the return-leg verification instead.
+        out = [
+            _leg("FRA", "LIS", (2026, 12, 31), (10, 0), (12, 20), 140, "LH", "400"),
+            _leg("LIS", "SFO", (2026, 12, 31), (14, 40), (18, 40), 400, "LH", "401"),
+        ]
+        html = _html_payload([_itinerary_record(out, 4166)])
+        harness = _FetchHarness(html)
+        points = fetch_day(harness.watch, harness.spec.departure_date,
+                           transport=harness.transport, timeout=5)
+        self.assertEqual(len(points), 1,
+                         "a 1-stop outbound fare must not be dropped by the min-stay check")
+        self.assertEqual(points[0].return_date, "",
+                         "an outbound-only record has no return date to report")
+        itineraries, filtered = _FetchHarness(html).run()
+        self.assertEqual(itineraries, [])
+        self.assertEqual(len(filtered), 1)
+        self.assertIn("return leg not present", filtered[0].reason)
+        self.assertEqual(harness._counting_run(html), 1)
 
     def test_return_with_4h_stopover_is_rejected(self):
         out, ret = _roundtrip_legs(ret_stopover_min=240)

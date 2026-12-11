@@ -371,44 +371,54 @@ def _carriers_for(legs: list[LegInfo]) -> str:
 def _verify_return_leg(
     return_legs: list[LegInfo],
     spec: RecrawlSpec,
-) -> tuple[bool, str, str, int, str]:
+) -> tuple[bool, bool, str, str, int, str]:
     """Check a parsed return leg against the spec.
 
-    Returns (ok, stop_city, flight_numbers, layover_minutes, reason): the
-    four itinerary fields plus the filter reason when ok is False. A leg
-    whose stopover cannot be computed yields ok=False with a reason - the
-    return is verified or rejected, never estimated.
+    Returns (ok, unverifiable, stop_city, flight_numbers, layover_minutes,
+    reason): the four itinerary fields plus the filter reason when ok is
+    False. A return leg that cannot be proven - a missing date or an
+    uncomputable stopover - sets unverifiable=True; the return is verified
+    or rejected, never estimated.
     """
     if not return_legs:
-        return (False, "", "", 0, "return leg not present in the payload")
+        return (False, True, "", "", 0, "return leg not present in the payload")
     # Return date: the selection must DEPART on the spec's return date. A
     # connection leg of that selection may roll past local midnight (e.g. an
     # overnight arrival next morning); what proves the trip is the first
     # return leg's day, and it must be the spec's return date.
     first = return_legs[0]
-    if first.date and first.date != spec.return_date:
+    if not first.date:
+        return (False, True, "", "", 0, "return leg carries no date")
+    if first.date != spec.return_date:
         return (
-            False, "", "", 0,
+            False, False, "", "", 0,
             f"return departs {first.date}, spec requires {spec.return_date}",
         )
     for leg in return_legs[1:]:
         if not leg.date:
-            return (False, "", "", 0, "return connection leg carries no date")
+            return (
+                False, True, "", "", 0,
+                "return connection leg carries no date",
+            )
     if len(return_legs) - 1 > spec.max_stops:
         return (
-            False, "", "", 0,
+            False, False, "", "", 0,
             f"return has {len(return_legs) - 1} stop(s), max is {spec.max_stops}",
         )
     layover = layover_minutes_between_legs(return_legs)
     if layover is None:
-        return (False, "", "", 0, "return layover cannot be computed from the payload")
+        return (
+            False, True, "", "", 0,
+            "return layover cannot be computed from the payload",
+        )
     if layover > spec.max_layover_min:
         return (
-            False, "", "", layover,
+            False, False, "", "", layover,
             f"return layover {layover} min exceeds max {spec.max_layover_min} min",
         )
     return (
         True,
+        False,
         _leg_stop_city(return_legs),
         _leg_labels(return_legs),
         layover,
@@ -435,25 +445,31 @@ def _extract_itineraries(
     """
     itineraries: list[Itinerary] = []
     filtered: list[FilteredItinerary] = []
+    unverified_total = 0
     for point in points:
         origin = watch.origin
         record = _lookup_record(point)
         out_legs = _itinerary_outbound_legs(record, watch) if record is not None else []
         ret_legs = _itinerary_return_legs(record, watch) if record is not None else []
 
-        if out_legs:
-            stop_city = _leg_stop_city(out_legs)
-            flight_numbers = _leg_labels(out_legs)
-            airlines = _carriers_for(out_legs)
-            layover = layover_minutes_between_legs(out_legs)
-        else:
-            # Fallback for points whose record cannot be re-parsed (schema
-            # drift in the record shape): keep the PricePoint-derived fields,
-            # which the fetch layer already extracted (carrier, duration).
-            stop_city = "DIRECT" if point.stop_count == 0 else (point.carrier or "STOP")
-            flight_numbers = f"{point.carrier or 'XX'} {point.itinerary_id or '000'}"
-            airlines = point.carrier or "Unknown"
-            layover = 0 if point.stop_count == 0 else _estimated_layover(point)
+        if not out_legs:
+            # The record cannot be re-parsed (schema drift, or a missing
+            # record): no leg of this price can be verified, so it is
+            # rejected with that recorded reason - never decorated with
+            # synthesized stop cities, flight numbers, or layovers.
+            filtered.append(FilteredItinerary(
+                origin=origin, destination=watch.destination,
+                description=f"{origin} → {watch.destination}",
+                price_cents=point.price_cents, currency=spec.currency,
+                reason="return leg not present in the payload",
+            ))
+            unverified_total += 1
+            continue
+
+        stop_city = _leg_stop_city(out_legs)
+        flight_numbers = _leg_labels(out_legs)
+        airlines = _carriers_for(out_legs)
+        layover = layover_minutes_between_legs(out_legs)
 
         description = (
             f"{origin} → {stop_city} → {watch.destination}"
@@ -472,9 +488,8 @@ def _extract_itineraries(
             ))
             continue
 
-        # Outbound layover rule - exact when the record parses, estimate
-        # otherwise (the estimate is the legacy behaviour for unparseable
-        # records; it never applies to the return leg, which rejects).
+        # Outbound layover rule: an uncomputable connection is unverifiable,
+        # never estimated.
         if layover is None:
             filtered.append(FilteredItinerary(
                 origin=origin, destination=watch.destination,
@@ -494,7 +509,7 @@ def _extract_itineraries(
 
         # Return-leg verification: reject, never estimate.
         verdict = _verify_return_leg(ret_legs, spec)
-        ok, ret_stop_city, ret_flight_numbers, ret_layover, reason = verdict
+        ok, unverifiable, ret_stop_city, ret_flight_numbers, ret_layover, reason = verdict
         if not ok:
             filtered.append(FilteredItinerary(
                 origin=origin, destination=watch.destination,
@@ -502,6 +517,8 @@ def _extract_itineraries(
                 price_cents=point.price_cents, currency=spec.currency,
                 reason=reason,
             ))
+            if unverifiable:
+                unverified_total += 1
             continue
 
         marketing_flight_numbers = (
@@ -532,7 +549,7 @@ def _extract_itineraries(
 
     # Rank: non-stop first, then by price, then by journey time
     itineraries.sort(key=lambda i: (i.stops, i.per_ticket_price_cents, i.journey_time_minutes))
-    return itineraries, filtered
+    return itineraries, filtered, unverified_total
 
 
 def _outbound_duration(legs: list[LegInfo]) -> int:
@@ -542,15 +559,6 @@ def _outbound_duration(legs: list[LegInfo]) -> int:
 def _lookup_record(point: PricePoint) -> Any:
     """The itinerary record a PricePoint was built from, when remembered."""
     return fetch_day_record(point.watch_id, point.departure_date, point.itinerary_id)
-
-
-def _estimated_layover(point: PricePoint) -> int:
-    """Legacy layover estimate for records the payload parser cannot read.
-
-    Only used for the outbound leg of points whose record cannot be re-parsed;
-    the return leg never estimates.
-    """
-    return max(0, point.total_duration_minutes - 1320)
 
 
 def _build_booking_url(watch: Watch, point: PricePoint) -> str:
@@ -851,18 +859,12 @@ def cmd_recrawl(args: argparse.Namespace) -> int:
                 continue
 
             # Extract and verify itineraries (both legs against the spec)
-            itineraries, filtered = _extract_itineraries(accepted, spec, watch)
-            all_itineraries.extend(itineraries)
-            all_filtered.extend(filtered)
             # "Lacked return verification" = the payload carried no verifiable
             # return leg (absent or unparseable), as opposed to a return leg
             # that exists but violates the spec (wrong date, stops, layover).
-            unverified = sum(
-                1 for f in filtered
-                if "not present in the payload" in f.reason
-                or "cannot be computed from the payload" in f.reason
-                or "carries no date" in f.reason
-            )
+            itineraries, filtered, unverified = _extract_itineraries(accepted, spec, watch)
+            all_itineraries.extend(itineraries)
+            all_filtered.extend(filtered)
             unverified_return_total += unverified
             print(f"    Found {len(itineraries)} matching itinerary(ies) for {origin}"
                   + (f" ({unverified} without a verifiable return)" if unverified else ""),

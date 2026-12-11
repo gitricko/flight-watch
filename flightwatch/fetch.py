@@ -652,7 +652,12 @@ def _itinerary_return_date(itin: Any, watch: Watch) -> str:
     for leg in reversed(legs):
         if _leg_endpoints(leg) == (watch.destination, watch.origin):
             return _leg_date(leg)
-    return _leg_date(legs[-1])
+    # The record carries no destination -> origin leg (the live round-trip
+    # initial-query shape serves outbound selections only): there is no
+    # return date to report. Falling back to the last leg's date would echo
+    # the departure date, passing the min-stay check as a 0-day stay and
+    # hiding the fare from downstream return-leg verification.
+    return ""
 
 
 @dataclass(frozen=True)
