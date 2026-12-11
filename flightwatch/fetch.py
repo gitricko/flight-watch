@@ -412,6 +412,69 @@ def _leg_date(leg: Any) -> str:
     return ""
 
 
+def _leg_clock(leg: Any) -> tuple[str, str, str] | None:
+    """(departure date, departs-at, arrives-at) of one leg, or None.
+
+    A leg carries its local schedule as two three-integer arrays:
+    `[YYYY, MM, DD]` followed by `[HH, MM]`, departure first, then arrival.
+    Return-leg verification reads these to prove the return day and to compute
+    stopover times, so the schedule slots are located by their shape rather
+    than by a bare index.
+    """
+    if not isinstance(leg, list):
+        return None
+    dates = [
+        el for el in leg
+        if isinstance(el, list)
+        and len(el) == 3
+        and all(isinstance(x, int) and not isinstance(x, bool) for x in el)
+        and 2000 < el[0] < 2100
+    ]
+    clocks = [
+        el for el in leg
+        if isinstance(el, list)
+        and len(el) == 2
+        and all(isinstance(x, int) and not isinstance(x, bool) for x in el)
+        and 0 <= el[0] < 24
+        and 0 <= el[1] < 60
+    ]
+    if len(dates) < 2 or len(clocks) < 2:
+        return None
+    dep_date = "%04d-%02d-%02d" % tuple(dates[0])
+    dep_at = "%02d:%02d" % tuple(clocks[0])
+    arr_at = "%02d:%02d" % tuple(clocks[1])
+    return dep_date, dep_at, arr_at
+
+
+def _leg_block_minutes(leg: Any) -> int | None:
+    """Block time of one leg in minutes, or None when the leg carries none.
+
+    A leg's schedule block is a `[HH, MM]` array followed by the same time
+    repeated as a plain minute count; the minute total is the first plain
+    integer between the schedule arrays, so the duration is read exactly
+    instead of being estimated. (A bare 0 here - an unknown duration - is
+    kept distinct from a missing one: return-leg checks reject rather than
+    estimate.)
+    """
+    if not isinstance(leg, list):
+        return None
+    block = None
+    for idx, element in enumerate(leg):
+        if isinstance(element, list) and len(element) == 2 and all(
+            isinstance(x, int) and not isinstance(x, bool) for x in element
+        ):
+            if 0 <= element[0] < 24 and 0 <= element[1] < 60:
+                block = element
+            continue
+        if block is not None and idx > 0:
+            minutes = _as_int(element)
+            if minutes is not None and minutes >= 0:
+                return minutes
+    if block is not None:
+        return block[0] * 60 + block[1]
+    return None
+
+
 def _leg_duration(leg: Any) -> int:
     """Block time of one leg, in minutes, from its duration slot."""
     if not isinstance(leg, list):
@@ -550,6 +613,24 @@ def _itinerary_stop_count(itin: Any) -> int:
     return max(0, len(_itinerary_legs(itin)) - 1)
 
 
+def _outbound_stop_count(itin: Any, watch: Watch) -> int:
+    """Stop count of the OUTBOUND selection only.
+
+    For one-way watches every leg is the outbound, so the whole-record count
+    is right. A round-trip record that carries return legs (a payload that
+    serves both directions in one answer) must not have its return stops
+    counted against the outbound's stop policy - the captain's max-stops cap
+    applies per direction. When the record carries only outbound legs (the
+    live round-trip initial-query shape), this equals the whole-record count.
+    """
+    if watch.trip != "roundtrip":
+        return _itinerary_stop_count(itin)
+    out = _itinerary_outbound_legs(itin, watch)
+    if out:
+        return max(0, len(out) - 1)
+    return _itinerary_stop_count(itin)
+
+
 def _itinerary_carrier(itin: Any) -> str:
     legs = _itinerary_legs(itin)
     if not legs:
@@ -572,6 +653,139 @@ def _itinerary_return_date(itin: Any, watch: Watch) -> str:
         if _leg_endpoints(leg) == (watch.destination, watch.origin):
             return _leg_date(leg)
     return _leg_date(legs[-1])
+
+
+@dataclass(frozen=True)
+class LegInfo:
+    """One flight leg of an itinerary, parsed for return-leg verification."""
+
+    origin: str
+    destination: str
+    date: str            # YYYY-MM-DD the leg departs (local)
+    depart_time: str     # HH:MM local departure, "" when the payload lacks it
+    arrive_time: str     # HH:MM local arrival, "" when the payload lacks it
+    duration_minutes: int
+    carrier: str         # marketing carrier code, e.g. "LH"
+    flight_number: str   # e.g. "492"
+
+    @property
+    def label(self) -> str:
+        if self.carrier and self.flight_number:
+            return f"{self.carrier} {self.flight_number}"
+        return self.carrier or self.flight_number or "?"
+
+
+def _leg_flight_number(leg: Any) -> str:
+    """The marketing flight number of one leg, e.g. `492`."""
+    if not isinstance(leg, list):
+        return ""
+    for element in leg:
+        if (
+            isinstance(element, list)
+            and len(element) >= 2
+            and isinstance(element[0], str)
+            and element[0].isalpha()
+            and isinstance(element[1], str)
+            and element[1].isdigit()
+        ):
+            return element[1]
+    return ""
+
+
+def _leg_info(leg: Any) -> LegInfo | None:
+    endpoints = _leg_endpoints(leg)
+    if endpoints is None:
+        return None
+    schedule = _leg_clock(leg)
+    duration = _leg_block_minutes(leg)
+    if schedule:
+        date, depart_time, arrive_time = schedule
+    else:
+        date, depart_time, arrive_time = _leg_date(leg), "", ""
+    return LegInfo(
+        origin=endpoints[0],
+        destination=endpoints[1],
+        date=date,
+        depart_time=depart_time,
+        arrive_time=arrive_time,
+        duration_minutes=duration if duration is not None else 0,
+        carrier=_carrier_from_leg(leg),
+        flight_number=_leg_flight_number(leg),
+    )
+
+
+def _itinerary_outbound_legs(itin: Any, watch: Watch) -> list[LegInfo]:
+    """The legs flying origin -> destination (the outbound selection)."""
+    out: list[LegInfo] = []
+    for leg in _itinerary_legs(itin):
+        info = _leg_info(leg)
+        if info is None:
+            return []
+        out.append(info)
+    if watch.trip == "roundtrip" and len(out) >= 2:
+        # Split outbound from return at the first leg that departs FROM the
+        # destination (the first backward hop); a record carrying both
+        # directions holds exactly one contiguous run of forward legs first.
+        for idx in range(1, len(out)):
+            if out[idx].origin == watch.destination and out[idx - 1].destination == watch.destination:
+                return out[:idx]
+        return out
+    return out
+
+
+def _itinerary_return_legs(itin: Any, watch: Watch) -> list[LegInfo]:
+    """The legs flying destination -> origin (the return selection).
+
+    Returns an empty list when the record carries no return legs. Verified
+    against the live payload on 2026-12: Google Flights' round-trip initial
+    query serves outbound-selection itineraries only - every leg of every
+    priced record departs on the outbound day; the return-leg selection lives
+    behind a second page interaction that this HTTP transport never performs,
+    and no payload field carries it. Callers must therefore treat an empty
+    list as "return not verifiable", never as a nonstop or cheap return.
+    """
+    out: list[LegInfo] = []
+    started = False
+    for leg in _itinerary_legs(itin):
+        info = _leg_info(leg)
+        if info is None:
+            return []
+        if info.origin == watch.destination:
+            started = True
+        if started:
+            out.append(info)
+    return out
+
+
+def layover_minutes_between_legs(legs: list[LegInfo]) -> int | None:
+    """The longest connection time across consecutive legs, in minutes.
+
+    A single leg has no connection and yields 0. With several legs any leg
+    missing an exact arrival time, next departure time, or date makes the
+    stopover unverifiable and the result is None - callers reject rather than
+    estimate. Both endpoints are local wall-clock times, so the connection is
+    `next departure datetime minus previous arrival datetime`; an arrival
+    later in the day than the next departure means the connection crosses
+    midnight (arrival rolls to the next day) and one more day is added.
+    """
+    if not legs:
+        return None
+    if len(legs) == 1:
+        return 0
+    worst = 0
+    for prev, nxt in zip(legs, legs[1:]):
+        if not prev.date or not prev.arrive_time or not nxt.date or not nxt.depart_time:
+            return None
+        try:
+            arr = _dt.datetime.strptime(f"{prev.date} {prev.arrive_time}", "%Y-%m-%d %H:%M")
+            nxt_dep = _dt.datetime.strptime(f"{nxt.date} {nxt.depart_time}", "%Y-%m-%d %H:%M")
+        except ValueError:
+            return None
+        gap = int((nxt_dep - arr).total_seconds() // 60)
+        if gap < 0:
+            gap += 24 * 60  # overnight connection at the stop airport
+        worst = max(worst, gap)
+    return worst
 
 
 def _itinerary_id(itin: Any) -> str:
@@ -606,6 +820,7 @@ def _pricepoint(
     cabin: str,
     price_units: int,
     itin: Any,
+    token: int = 0,
 ) -> PricePoint:
     return PricePoint(
         watch_id=watch.watch_id,
@@ -620,7 +835,11 @@ def _pricepoint(
         total_duration_minutes=_itinerary_duration(itin),
         source=watch.source,
         transport=watch.transport,
-        itinerary_id=_itinerary_id(itin),
+        # The itinerary_id slot doubles as the record's token within one
+        # fetch_day answer when Google gives no slice-id, so a caller that
+        # saw the raw records can re-look-up any point's record. It stays a
+        # Google identifier otherwise, so store rows keep their meaning.
+        itinerary_id=_itinerary_id(itin) or (f"tok-{token}" if token else ""),
     )
 
 
@@ -673,12 +892,13 @@ def fetch_day(
         )
 
     best: dict[tuple[int, str], PricePoint] = {}
-    for itin, price in pairs:
-        stops = _itinerary_stop_count(itin)
+    best_records: dict[tuple[int, str], Any] = {}
+    for token, (itin, price) in enumerate(pairs):
+        stops = _outbound_stop_count(itin, watch)
         if not _respects_stops(watch, stops):
             continue
         cabin = watch.cabins[0] if watch.cabins else "economy"
-        point = _pricepoint(watch, departure_date, stops, cabin, price, itin)
+        point = _pricepoint(watch, departure_date, stops, cabin, price, itin, token=token)
         return_date = point.return_date
         if not _accepts_stay(watch, departure_date, return_date):
             continue
@@ -686,7 +906,39 @@ def fetch_day(
         current = best.get(key)
         if current is None or point.price_cents < current.price_cents:
             best[key] = point
+            best_records[key] = itin
+    # Remember the winning record of each family so a caller (recrawl) can
+    # re-parse the payload for both legs' flight numbers and exact layovers
+    # without re-fetching. The cache is keyed by the point's identity and
+    # holds only one fetch_day's winners.
+    for point in best.values():
+        _remember_day_record(watch.watch_id, departure_date, point, best_records[(point.stop_count, point.cabin)])
     return sorted(best.values(), key=lambda p: (p.stop_count, p.price_cents))
+
+
+# The itinerary records behind the last fetch_day answer, keyed by
+# (watch_id, departure_date, itinerary_id). Bounded to the most recent fetch
+# so memory stays flat; recrawl consumes it right after each fetch_day call.
+_DAY_RECORDS: dict[tuple[str, str, str], Any] = {}
+_DAY_RECORDS_LIMIT = 128
+
+
+def _remember_day_record(watch_id: str, departure_date: str, point: PricePoint, record: Any) -> None:
+    key = (watch_id, departure_date, point.itinerary_id)
+    _DAY_RECORDS[key] = record
+    while len(_DAY_RECORDS) > _DAY_RECORDS_LIMIT:
+        _DAY_RECORDS.pop(next(iter(_DAY_RECORDS)))
+
+
+def fetch_day_record(watch_id: str, departure_date: str, itinerary_id: str) -> Any:
+    """The raw itinerary record a fetch_day PricePoint was built from.
+
+    Returns None when the record is not remembered (a different process, an
+    evicted entry, or a point built elsewhere). Recrawl uses this to parse
+    both legs of the round trip; the return value is the payload's own array
+    structure, read through this module's leg helpers.
+    """
+    return _DAY_RECORDS.get((watch_id, departure_date, itinerary_id))
 
 
 def cheapest_unit_price(payload: Any) -> int | None:

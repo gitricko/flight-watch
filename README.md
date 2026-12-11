@@ -404,8 +404,22 @@ This writes two files to `out_dir`:
 - One fetch per origin, with a polite sleep between origins.
 - Fare guard runs on every origin's results (placeholder fares are quarantined,
   not stored).
+- Return-leg verification: a round-trip price is only presented as bookable
+  when its return leg parses and matches the spec (return date, stop count,
+  layover cap). The layover rule applies to both legs. A price whose return
+  leg cannot be verified is filtered out with a recorded reason and counted
+  in a report-level warning - never estimated. Note: Google Flights' round-trip
+  initial query returns outbound-selection itineraries only; the return-leg
+  selection lives behind a second page step this HTTP transport does not
+  perform, so in practice every initial-query price is rejected as an
+  unverifiable return until the payload carries return legs (the verification
+  then applies unchanged).
+- The ranked table shows both legs: outbound routing + layover + flight
+  numbers, and return routing + layover + flight numbers.
 - Stable itinerary key for joining across days: (origin, stop-city-or-DIRECT,
-  marketing flight numbers).
+  marketing flight numbers), where the flight-number string covers outbound
+  and return legs alike ("TP 123/TP 456 out, UA 880 return"), so the key
+  stays stable across days for the same itinerary.
 - The history file is derived, never hand-edited; missing days show as absent,
   not zero.
 
