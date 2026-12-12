@@ -416,35 +416,58 @@ def _leg_date(leg: Any) -> str:
 def _leg_clock(leg: Any) -> tuple[str, str, str] | None:
     """(departure date, departs-at, arrives-at) of one leg, or None.
 
-    A leg carries its local schedule as two three-integer arrays:
-    `[YYYY, MM, DD]` followed by `[HH, MM]`, departure first, then arrival.
-    Return-leg verification reads these to prove the return day and to compute
-    stopover times, so the schedule slots are located by their shape rather
-    than by a bare index.
+    A leg carries its local schedule as three-integer `[YYYY, MM, DD]` date
+    arrays (departure first, then arrival) and two-element `[HH, MM]` clock
+    arrays (departure first, then arrival). Return-leg verification reads
+    these to prove the return day and to compute stopover times, so the
+    schedule slots are located by their shape rather than by a bare index.
+
+    The two arrays are paired positionally: clock i belongs to date i. A leg
+    whose arrival clock sits in a `null` slot (Google serves some 1-stop
+    records that way) carries no exact arrival and yields None - callers
+    reject the connection rather than estimate it from the block time.
     """
     if not isinstance(leg, list):
         return None
-    dates = [
-        el for el in leg
-        if isinstance(el, list)
-        and len(el) == 3
-        and all(isinstance(x, int) and not isinstance(x, bool) for x in el)
-        and 2000 < el[0] < 2100
-    ]
-    clocks = [
-        el for el in leg
-        if isinstance(el, list)
-        and len(el) == 2
-        and all(isinstance(x, int) and not isinstance(x, bool) for x in el)
-        and 0 <= el[0] < 24
-        and 0 <= el[1] < 60
-    ]
+
+    def _is_date(el: Any) -> bool:
+        return (
+            isinstance(el, list)
+            and len(el) == 3
+            and all(isinstance(x, int) and not isinstance(x, bool) for x in el)
+            and 2000 < el[0] < 2100
+        )
+
+    def _is_clock(el: Any) -> bool:
+        return (
+            isinstance(el, list)
+            and len(el) == 2
+            and all(isinstance(x, int) and not isinstance(x, bool) for x in el)
+            and 0 <= el[0] < 24
+            and 0 <= el[1] < 60
+        )
+
+    def _date_str(el: Any) -> str:
+        return "%04d-%02d-%02d" % (el[0], el[1], el[2])
+
+    def _clock_str(el: Any) -> str:
+        return "%02d:%02d" % (el[0], el[1])
+
+    # The schedule slots sit at fixed positions across the recorded live
+    # payload generations: departure clock at 8, arrival clock at 10, and the
+    # departure/arrival dates at 20/21. Reading them by position keeps an
+    # unrelated `[HH, MM]`-shaped field elsewhere in the leg from shifting the
+    # pairing. When a leg does not carry that layout (an older recorded shape
+    # packs the same slots at different positions), fall back to the
+    # shape-based reading: the first two date-shaped arrays and the first two
+    # clock-shaped arrays, paired positionally.
+    if len(leg) > 21 and _is_date(leg[20]) and _is_date(leg[21]) and _is_clock(leg[8]) and _is_clock(leg[10]):
+        return _date_str(leg[20]), _clock_str(leg[8]), _clock_str(leg[10])
+    dates = [el for el in leg if _is_date(el)]
+    clocks = [el for el in leg if _is_clock(el)]
     if len(dates) < 2 or len(clocks) < 2:
         return None
-    dep_date = f"{dates[0][0]:04d}-{dates[0][1]:02d}-{dates[0][2]:02d}"
-    dep_at = f"{clocks[0][0]:02d}:{clocks[0][1]:02d}"
-    arr_at = f"{clocks[1][0]:02d}:{clocks[1][1]:02d}"
-    return dep_date, dep_at, arr_at
+    return _date_str(dates[0]), _clock_str(clocks[0]), _clock_str(clocks[1])
 
 
 def _leg_block_minutes(leg: Any) -> int | None:
@@ -456,23 +479,48 @@ def _leg_block_minutes(leg: Any) -> int | None:
     instead of being estimated. (A bare 0 here - an unknown duration - is
     kept distinct from a missing one: return-leg checks reject rather than
     estimate.)
+
+    The slot is located by leg position, not by scanning: the departure clock
+    sits at slot 8 and the block-minute count at slot 11 across every
+    recorded payload generation (the layouts that place a plain flag integer
+    between the clocks carry the block count at a different position, so a
+    "first integer after the clocks" scan misreads them). When the leg does
+    not carry the standard layout, the shape-based scan is the fallback.
     """
     if not isinstance(leg, list):
         return None
-    block = None
+
+    def _is_clock(el: Any) -> bool:
+        return (
+            isinstance(el, list)
+            and len(el) == 2
+            and all(isinstance(x, int) and not isinstance(x, bool) for x in el)
+            and 0 <= el[0] < 24
+            and 0 <= el[1] < 60
+        )
+
+    # Standard layout: departure clock at 8, block-minute count at 11.
+    if len(leg) > 11 and _is_clock(leg[8]) and not isinstance(leg[11], bool):
+        minutes = _as_int(leg[11])
+        if minutes is not None and 0 <= minutes < 3000:
+            return minutes
+    # Fallback: the first plain integer after the schedule arrays, skipping
+    # every array and boolean slot so a flag integer can never be mistaken
+    # for the block time.
+    seen_clock = False
     for idx, element in enumerate(leg):
-        if isinstance(element, list) and len(element) == 2 and all(
-            isinstance(x, int) and not isinstance(x, bool) for x in element
-        ):
-            if 0 <= element[0] < 24 and 0 <= element[1] < 60:
-                block = element
+        if isinstance(element, list):
+            if _is_clock(element):
+                seen_clock = True
             continue
-        if block is not None and idx > 0:
+        if isinstance(element, bool):
+            continue
+        if idx == 0:
+            continue
+        if seen_clock:
             minutes = _as_int(element)
-            if minutes is not None and minutes >= 0:
+            if minutes is not None and 0 <= minutes < 3000:
                 return minutes
-    if block is not None:
-        return block[0] * 60 + block[1]
     return None
 
 
