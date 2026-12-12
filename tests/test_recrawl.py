@@ -440,21 +440,28 @@ class RecrawlIntegrationTests(unittest.TestCase):
 
             # Verify we got some points
             self.assertTrue(points)
-            self.assertEqual(len(points), 1)  # cheapest per (stops, cabin)
 
-            # Test itinerary extraction
-            itineraries = _extract_itineraries(points, spec, watch)
-            self.assertTrue(len(itineraries) > 0)
-
-            # Check the itinerary has expected fields
-            it = itineraries[0]
-            self.assertEqual(it.origin, "FRA")
-            self.assertEqual(it.destination, "SFO")
-            self.assertEqual(it.departure_date, "2026-12-05")
-            self.assertEqual(it.return_date, "2026-12-12")
-            self.assertEqual(it.cabin, "economy")
-            self.assertTrue(it.per_ticket_price_cents > 0)
-            self.assertTrue(it.journey_time_minutes > 0)
+            # Test itinerary extraction. The one-way fixture carries no
+            # return legs, so every candidate is filtered out as an
+            # unverifiable return and nothing is presented as bookable. One
+            # recorded candidate has an outbound connection the payload
+            # cannot time exactly; that price is rejected by the outbound
+            # layover check, which is distinct from lacking return
+            # verification.
+            itineraries, filtered, unverified = _extract_itineraries(points, spec, watch)
+            self.assertEqual(itineraries, [])
+            self.assertTrue(filtered)
+            self.assertTrue(
+                all(
+                    "return leg not present" in f.reason
+                    or "cannot be computed from the payload" in f.reason
+                    for f in filtered
+                ),
+                "a payload without return legs rejects every price",
+            )
+            self.assertEqual(unverified, sum(
+                1 for f in filtered if "return leg not present" in f.reason
+            ))
 
 
 # Import Path for the test

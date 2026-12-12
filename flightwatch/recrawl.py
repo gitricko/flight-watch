@@ -6,17 +6,34 @@ origins/destination/dates/cabin/passengers/filters) and:
 1. Runs one fetch per origin through the existing fetch layer (reuse Watch +
    URL builder, with the date window pinned to the spec's fixed dates via
    min_stay_days).
-2. Writes a dated report `report-YYYY-MM-DD.md` with the same ranked-table
-   shape as the day-0 report: caption, ranked table (rank, origin, routing,
-   layover, airlines+flight numbers, journey time, per-ticket price, pax-scaled
-   total, booking URL), direct-vs-1stop callouts, and filtered-out-rows record.
+2. Writes a dated report `report-YYYY-MM-DD.md`: caption, ranked table (rank,
+   origin, outbound routing + layover + airlines/flight numbers, return
+   routing + layover + airlines/flight numbers, journey time, per-ticket
+   price, pax-scaled total, booking URL), direct-vs-1stop callouts, a Warnings
+   section (how many prices lacked return-leg verification), and the
+   filtered-out itineraries with their reasons.
 3. Regenerates `price-history.md` in the same out_dir from ALL dated reports
    present (day-0 `report.md` or dated `report-YYYY-MM-DD.md`): per itinerary
    key (origin, stop-city-or-DIRECT, marketing flight numbers) - first-seen
    date, price on each dated day, day-over-day delta (+/-%), cumulative delta
    vs day 0, and a verdict (falling / flat / rising / volatile).
 
-Stable itinerary key: (origin, stop_city_or_DIRECT, marketing_flight_numbers).
+Stable itinerary key: (origin, stop_city_or_DIRECT, marketing_flight_numbers),
+where the flight-number string covers outbound and return legs alike
+("TP 123/TP 456 out, UA 880/UA 990 return"), so the key still identifies the
+exact itinerary across days.
+
+RETURN-LEG VERIFICATION: a round-trip price is only bookable when its return
+leg can be verified against the spec (return date, cabin, stop count, layover
+cap). The fetch layer returns one PricePoint per (stop-count, cabin) with the
+outbound selection's legs only - Google Flights' round-trip initial query
+answers with outbound-selection itineraries; the return-leg selection lives
+behind a second page interaction this HTTP transport never performs, and no
+payload field carries it. So a point without a parsed return leg is a
+price without a verifiable return: it is filtered out (never presented as
+bookable, never estimated) and counted in a report-level warning. If the
+payload ever starts carrying return legs, `_itinerary_return_legs` picks them
+up and the verification below applies to them unchanged.
 """
 
 from __future__ import annotations
@@ -29,18 +46,23 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
+from .fareguard import FareGuard, screen
 from .fetch import (
     DEFAULT_TIMEOUT_SECONDS,
     FetchError,
+    LegInfo,
     NoFaresError,
+    _itinerary_outbound_legs,
+    _itinerary_return_legs,
     fetch_day,
+    fetch_day_record,
+    layover_minutes_between_legs,
     register_transport,
 )
-from .fareguard import FareGuard, screen
 from .prices import PricePoint
-from .watch import Watch, DateWindow, StopPolicy, AlertRule, Delivery
+from .watch import AlertRule, DateWindow, Delivery, StopPolicy, Watch
 
 # How long to sleep between per-origin fetches to be polite.
 INTER_ORIGIN_SLEEP_SECONDS = 2.0
@@ -105,13 +127,18 @@ class Itinerary:
     cabin: str
     stops: int
     stop_city: str                 # e.g. "LIS" or "DIRECT"
-    marketing_flight_numbers: str  # e.g. "TP 123 / TP 456" or "UA 987"
+    marketing_flight_numbers: str  # e.g. "TP 123/TP 456 out, UA 880 return"
     airlines: str                  # e.g. "TAP Air Portugal" or "United"
     journey_time_minutes: int      # total door-to-door
-    layover_minutes: int           # max layover across all connections
+    layover_minutes: int           # max layover across outbound connections
     per_ticket_price_cents: int
     currency: str
     booking_url: str
+    return_stops: int = 0                     # stops on the return leg
+    return_stop_city: str = "DIRECT"          # e.g. "LIS" or "DIRECT"
+    return_layover_minutes: int = 0           # max layover on the return leg
+    return_flight_numbers: str = ""           # e.g. "UA 880/UA 990"
+    return_airlines: str = ""                 # marketing carriers on the return
 
     def key(self) -> tuple[str, str, str]:
         """Stable key for joining across days: (origin, stop_city, flight_numbers)."""
@@ -126,13 +153,36 @@ class Itinerary:
         return f"{h}h {m:02d}m"
 
     def layover_str(self) -> str:
-        if self.layover_minutes <= 0:
-            return "DIRECT"
-        h = self.layover_minutes // 60
-        m = self.layover_minutes % 60
-        if h == 0:
-            return f"{m}min"
-        return f"{h}h {m:02d}m"
+        return layover_str(self.layover_minutes)
+
+
+def layover_str(minutes: int) -> str:
+    """Shared layover formatting for the outbound and return columns."""
+    if minutes <= 0:
+        return "DIRECT"
+    h = minutes // 60
+    m = minutes % 60
+    if h == 0:
+        return f"{m}min"
+    return f"{h}h {m:02d}m"
+
+
+@dataclass(frozen=True)
+class FilteredItinerary:
+    """One candidate that failed the spec filters, with the reason it failed."""
+
+    origin: str
+    destination: str
+    description: str               # human-readable itinerary description
+    price_cents: int
+    currency: str
+    reason: str                    # why it was filtered out
+
+    def line(self) -> str:
+        return (
+            f"- {self.origin} → {self.destination}: {self.description} "
+            f"({self.price_cents / 100:.2f} {self.currency}): {self.reason}"
+        )
 
 
 @dataclass
@@ -145,6 +195,8 @@ class RecrawlReport:
     itineraries: list[Itinerary]   # all that passed filters, ranked
     no_fares_origins: list[str]    # origins that returned NoFares
     errors: list[str]              # fetch errors per origin
+    filtered: list[FilteredItinerary] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
     def caption(self) -> str:
         origins = ", ".join(self.spec.origins)
@@ -172,6 +224,20 @@ class RecrawlReport:
             lines += self._direct_vs_1stop_callouts()
             lines.append("")
 
+        if self.warnings:
+            lines.append("## Warnings")
+            lines.append("")
+            for w in self.warnings:
+                lines.append(f"- {w}")
+            lines.append("")
+
+        if self.filtered:
+            lines.append("## Filtered-out itineraries")
+            lines.append("")
+            for f in self.filtered:
+                lines.append(f.line())
+            lines.append("")
+
         if self.no_fares_origins:
             lines.append("## Origins with no fares")
             lines.append("")
@@ -192,18 +258,30 @@ class RecrawlReport:
     def _ranked_table(self) -> list[str]:
         lines = ["## Ranked itineraries", ""]
         lines.append(
-            "| Rank | Origin | Routing | Layover | Airlines + Flight Numbers | "
+            "| Rank | Origin | Routing | Out Layover | Out Flight Numbers | "
+            "Return Routing | Return Layover | Return Flight Numbers | "
             "Journey Time | Per-Ticket Price | Pax Total | Booking URL |"
         )
         lines.append(
-            "| ---- | ------ | ------- | ------- | ------------------------- | "
+            "| ---- | ------ | ------- | ----------- | ------------------- | "
+            "---------------- | ---------------- | ------------------------- | "
             "------------ | ---------------- | --------- | ----------- |"
         )
         for rank, it in enumerate(self.itineraries, 1):
             routing = f"{it.origin} → {it.stop_city} → {it.destination}" if it.stop_city != "DIRECT" else f"{it.origin} → {it.destination}"
+            return_routing = (
+                f"{it.destination} → {it.return_stop_city} → {it.origin}"
+                if it.return_stop_city != "DIRECT"
+                else f"{it.destination} → {it.origin}"
+            )
+            return_layover = (
+                layover_str(it.return_layover_minutes) if it.return_stop_city != "DIRECT" else "DIRECT"
+            )
             lines.append(
                 f"| {rank} | {it.origin} | {routing} | {it.layover_str()} | "
                 f"{it.airlines} / {it.marketing_flight_numbers} | "
+                f"{return_routing} | {return_layover} | "
+                f"{it.return_airlines} / {it.return_flight_numbers} | "
                 f"{it.journey_time_str()} | "
                 f"{it.per_ticket_price_cents / 100:.2f} {it.currency} | "
                 f"{it.pax_scaled_total_cents(self.spec.passengers) / 100:.2f} {it.currency} | "
@@ -270,61 +348,219 @@ def _build_watch_for_origin(spec: RecrawlSpec, origin: str) -> Watch:
 
 # --- Itinerary extraction from fetch results ----------------------------------
 
+def _leg_labels(legs: list[LegInfo]) -> str:
+    """Flight numbers of a leg list, e.g. "TP 575/TP 239"."""
+    labels = [leg.label for leg in legs if leg.label]
+    return "/".join(labels)
+
+
+def _leg_stop_city(legs: list[LegInfo]) -> str:
+    """The stop airport of an indirect leg list, or DIRECT when nonstop."""
+    if len(legs) <= 1:
+        return "DIRECT"
+    return legs[0].destination
+
+
+def _carriers_for(legs: list[LegInfo]) -> str:
+    """Distinct marketing carrier codes across a leg list."""
+    seen: list[str] = []
+    for leg in legs:
+        if leg.carrier and leg.carrier not in seen:
+            seen.append(leg.carrier)
+    return " / ".join(seen) or "Unknown"
+
+
+def _verify_return_leg(
+    return_legs: list[LegInfo],
+    spec: RecrawlSpec,
+) -> tuple[bool, bool, str, str, int, str]:
+    """Check a parsed return leg against the spec.
+
+    Returns (ok, unverifiable, stop_city, flight_numbers, layover_minutes,
+    reason): the four itinerary fields plus the filter reason when ok is
+    False. A return leg that cannot be proven - a missing date or an
+    uncomputable stopover - sets unverifiable=True; the return is verified
+    or rejected, never estimated.
+    """
+    if not return_legs:
+        return (False, True, "", "", 0, "return leg not present in the payload")
+    # Return date: the selection must DEPART on the spec's return date. A
+    # connection leg of that selection may roll past local midnight (e.g. an
+    # overnight arrival next morning); what proves the trip is the first
+    # return leg's day, and it must be the spec's return date.
+    first = return_legs[0]
+    if not first.date:
+        return (False, True, "", "", 0, "return leg carries no date")
+    if first.date != spec.return_date:
+        return (
+            False, False, "", "", 0,
+            f"return departs {first.date}, spec requires {spec.return_date}",
+        )
+    for leg in return_legs[1:]:
+        if not leg.date:
+            return (
+                False, True, "", "", 0,
+                "return connection leg carries no date",
+            )
+    if len(return_legs) - 1 > spec.max_stops:
+        return (
+            False, False, "", "", 0,
+            f"return has {len(return_legs) - 1} stop(s), max is {spec.max_stops}",
+        )
+    layover = layover_minutes_between_legs(return_legs)
+    if layover is None:
+        return (
+            False, True, "", "", 0,
+            "return layover cannot be computed from the payload",
+        )
+    if layover > spec.max_layover_min:
+        return (
+            False, False, "", "", layover,
+            f"return layover {layover} min exceeds max {spec.max_layover_min} min",
+        )
+    return (
+        True,
+        False,
+        _leg_stop_city(return_legs),
+        _leg_labels(return_legs),
+        layover,
+        "",
+    )
+
+
 def _extract_itineraries(
     points: list[PricePoint],
     spec: RecrawlSpec,
     watch: Watch,
-) -> list[Itinerary]:
-    """Convert fetch PricePoints into full round-trip Itineraries.
+) -> tuple[list[Itinerary], list[FilteredItinerary]]:
+    """Convert fetch PricePoints into verified round-trip Itineraries.
 
-    The fetch layer returns cheapest fare per (departure_date, stop_count, cabin).
-    We need to reconstruct the full itinerary details from the payload.
-    For now, we synthesize from the PricePoint fields.
+    The fetch layer returns the cheapest fare per (departure_date, stop_count,
+    cabin) for the outbound selection. Each point is re-parsed from the
+    payload (via the fetch layer's itinerary record it was built from) so both
+    legs' flight numbers, stop airports, and exact layovers are known; the
+    return leg is then verified against the spec. A price whose return leg
+    cannot be verified is filtered out - never presented as bookable and never
+    estimated - with a recorded reason.
+
+    Returns (accepted, filtered).
     """
     itineraries: list[Itinerary] = []
+    filtered: list[FilteredItinerary] = []
+    unverified_total = 0
     for point in points:
-        # Determine stop city
-        if point.stop_count == 0:
-            stop_city = "DIRECT"
-        else:
-            # We don't have the stop city in PricePoint; use carrier as proxy
-            # In a real implementation, this would come from the parsed payload
-            stop_city = point.carrier or "STOP"
+        origin = watch.origin
+        record = _lookup_record(point)
+        out_legs = _itinerary_outbound_legs(record, watch) if record is not None else []
+        ret_legs = _itinerary_return_legs(record, watch) if record is not None else []
 
-        # Build marketing flight numbers (placeholder - would come from payload)
-        flight_numbers = f"{point.carrier or 'XX'} {point.itinerary_id or '000'}"
+        if not out_legs:
+            # The record cannot be re-parsed (schema drift, or a missing
+            # record): no leg of this price can be verified, so it is
+            # rejected with that recorded reason - never decorated with
+            # synthesized stop cities, flight numbers, or layovers.
+            filtered.append(FilteredItinerary(
+                origin=origin, destination=watch.destination,
+                description=f"{origin} → {watch.destination}",
+                price_cents=point.price_cents, currency=spec.currency,
+                reason="return leg not present in the payload",
+            ))
+            unverified_total += 1
+            continue
 
-        # Layover - not in PricePoint; default to 0 for direct, estimate for 1-stop
-        layover = 0
-        if point.stop_count == 1:
-            # Rough estimate: total duration - 2 * typical flight time
-            # For FRA-SFO: ~11h flight each way = 660 min each, so layover = total - 1320
-            layover = max(0, point.total_duration_minutes - 1320)
+        stop_city = _leg_stop_city(out_legs)
+        flight_numbers = _leg_labels(out_legs)
+        airlines = _carriers_for(out_legs)
+        layover = layover_minutes_between_legs(out_legs)
 
+        description = (
+            f"{origin} → {stop_city} → {watch.destination}"
+            if stop_city != "DIRECT"
+            else f"{origin} → {watch.destination}"
+        )
+
+        # Cabin: the spec's cabin is the query's cabin (the fetch layer queries
+        # with watch.cabins[0]); a point in another cabin is not this trip.
+        if spec.cabin != "any" and point.cabin != spec.cabin:
+            filtered.append(FilteredItinerary(
+                origin=origin, destination=watch.destination,
+                description=f"{description} ({flight_numbers})",
+                price_cents=point.price_cents, currency=spec.currency,
+                reason=f"cabin {point.cabin!r} does not match spec cabin {spec.cabin!r}",
+            ))
+            continue
+
+        # Outbound layover rule: an uncomputable connection is unverifiable,
+        # never estimated.
+        if layover is None:
+            filtered.append(FilteredItinerary(
+                origin=origin, destination=watch.destination,
+                description=f"{description} ({flight_numbers})",
+                price_cents=point.price_cents, currency=spec.currency,
+                reason="outbound layover cannot be computed from the payload",
+            ))
+            continue
+        if layover > spec.max_layover_min:
+            filtered.append(FilteredItinerary(
+                origin=origin, destination=watch.destination,
+                description=f"{description} ({flight_numbers})",
+                price_cents=point.price_cents, currency=spec.currency,
+                reason=f"outbound layover {layover} min exceeds max {spec.max_layover_min} min",
+            ))
+            continue
+
+        # Return-leg verification: reject, never estimate.
+        verdict = _verify_return_leg(ret_legs, spec)
+        ok, unverifiable, ret_stop_city, ret_flight_numbers, ret_layover, reason = verdict
+        if not ok:
+            filtered.append(FilteredItinerary(
+                origin=origin, destination=watch.destination,
+                description=f"{description} ({flight_numbers})",
+                price_cents=point.price_cents, currency=spec.currency,
+                reason=reason,
+            ))
+            if unverifiable:
+                unverified_total += 1
+            continue
+
+        marketing_flight_numbers = (
+            f"{flight_numbers} out, {ret_flight_numbers} return"
+        )
         it = Itinerary(
-            origin=point.watch_id.split("-")[1] if "-" in point.watch_id else watch.origin,
+            origin=origin,
             destination=watch.destination,
             departure_date=spec.departure_date,
             return_date=spec.return_date,
             cabin=spec.cabin,
             stops=point.stop_count,
             stop_city=stop_city,
-            marketing_flight_numbers=flight_numbers,
-            airlines=point.carrier or "Unknown",
-            journey_time_minutes=point.total_duration_minutes,
+            marketing_flight_numbers=marketing_flight_numbers,
+            airlines=airlines,
+            journey_time_minutes=point.total_duration_minutes or _outbound_duration(out_legs),
             layover_minutes=layover,
             per_ticket_price_cents=point.price_cents,
             currency=spec.currency,
             booking_url=_build_booking_url(watch, point),
+            return_stops=max(0, len(ret_legs) - 1),
+            return_stop_city=ret_stop_city,
+            return_layover_minutes=ret_layover,
+            return_flight_numbers=ret_flight_numbers,
+            return_airlines=_carriers_for(ret_legs),
         )
         itineraries.append(it)
 
-    # Filter by max layover
-    filtered = [it for it in itineraries if it.layover_minutes <= spec.max_layover_min]
-
     # Rank: non-stop first, then by price, then by journey time
-    filtered.sort(key=lambda i: (i.stops, i.per_ticket_price_cents, i.journey_time_minutes))
-    return filtered
+    itineraries.sort(key=lambda i: (i.stops, i.per_ticket_price_cents, i.journey_time_minutes))
+    return itineraries, filtered, unverified_total
+
+
+def _outbound_duration(legs: list[LegInfo]) -> int:
+    return sum(leg.duration_minutes for leg in legs)
+
+
+def _lookup_record(point: PricePoint) -> Any:
+    """The itinerary record a PricePoint was built from, when remembered."""
+    return fetch_day_record(point.watch_id, point.departure_date, point.itinerary_id)
 
 
 def _build_booking_url(watch: Watch, point: PricePoint) -> str:
@@ -427,6 +663,8 @@ def _load_all_reports(out_dir: Path) -> list[RecrawlReport]:
                 itineraries=[Itinerary(**it) for it in data["itineraries"]],
                 no_fares_origins=data.get("no_fares_origins", []),
                 errors=data.get("errors", []),
+                filtered=[FilteredItinerary(**f) for f in data.get("filtered", [])],
+                warnings=data.get("warnings", []),
             )
             reports.append(report)
         except Exception:
@@ -553,6 +791,8 @@ def _write_report_json(report: RecrawlReport, out_dir: Path) -> Path:
         "itineraries": [it.__dict__ for it in report.itineraries],
         "no_fares_origins": report.no_fares_origins,
         "errors": report.errors,
+        "filtered": [f.__dict__ for f in report.filtered],
+        "warnings": report.warnings,
     }
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
     return path
@@ -583,8 +823,10 @@ def cmd_recrawl(args: argparse.Namespace) -> int:
     timestamp = _dt.datetime.now(_dt.UTC).replace(microsecond=0).isoformat()
 
     all_itineraries: list[Itinerary] = []
+    all_filtered: list[FilteredItinerary] = []
     no_fares_origins: list[str] = []
     errors: list[str] = []
+    unverified_return_total = 0
 
     print(f"Recrawling {spec.origins} → {spec.destination} "
           f"({spec.departure_date} / {spec.return_date}, {spec.cabin}, {spec.passengers} pax)")
@@ -618,10 +860,17 @@ def cmd_recrawl(args: argparse.Namespace) -> int:
                 no_fares_origins.append(origin)
                 continue
 
-            # Extract itineraries
-            itineraries = _extract_itineraries(accepted, spec, watch)
+            # Extract and verify itineraries (both legs against the spec)
+            # "Lacked return verification" = the payload carried no verifiable
+            # return leg (absent or unparseable), as opposed to a return leg
+            # that exists but violates the spec (wrong date, stops, layover).
+            itineraries, filtered, unverified = _extract_itineraries(accepted, spec, watch)
             all_itineraries.extend(itineraries)
-            print(f"    Found {len(itineraries)} matching itinerary(ies) for {origin}", file=sys.stderr)
+            all_filtered.extend(filtered)
+            unverified_return_total += unverified
+            print(f"    Found {len(itineraries)} matching itinerary(ies) for {origin}"
+                  + (f" ({unverified} without a verifiable return)" if unverified else ""),
+                  file=sys.stderr)
 
         except NoFaresError as exc:
             no_fares_origins.append(origin)
@@ -633,6 +882,16 @@ def cmd_recrawl(args: argparse.Namespace) -> int:
     # Rank all itineraries globally
     all_itineraries.sort(key=lambda it: (it.stops, it.per_ticket_price_cents, it.journey_time_minutes))
 
+    warnings: list[str] = []
+    if unverified_return_total:
+        warnings.append(
+            f"{unverified_return_total} round-trip price(s) lacked return-leg verification "
+            f"and were filtered out, not presented as bookable. Google Flights' round-trip "
+            f"initial query returns outbound-selection itineraries only; the return-leg "
+            f"selection requires a second page step this HTTP transport does not perform, "
+            f"so an unverifiable return is a hard reject, never an estimate."
+        )
+
     # Build report
     report = RecrawlReport(
         spec=spec,
@@ -641,6 +900,8 @@ def cmd_recrawl(args: argparse.Namespace) -> int:
         itineraries=all_itineraries,
         no_fares_origins=no_fares_origins,
         errors=errors,
+        filtered=all_filtered,
+        warnings=warnings,
     )
 
     # Write dated report
