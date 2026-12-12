@@ -66,6 +66,12 @@ from .fetch import (
     layover_minutes_between_legs,
     register_transport,
 )
+from .obscura import (
+    OBSCURA,
+    cdp_endpoint_reachable,
+    obscura_transport,
+    resolve_transport,
+)
 from .prices import PricePoint
 from .return_leg import (
     DEFAULT_FLOW_TIMEOUT_SECONDS,
@@ -872,6 +878,34 @@ def _write_report_json(report: RecrawlReport, out_dir: Path) -> Path:
     return path
 
 
+# --- Transport selection ------------------------------------------------------
+
+
+def _select_fetch_transport(args: argparse.Namespace, origin: str):
+    """The fetch transport for one origin's day fetch.
+
+    Obscura is the default browser transport: when the Obscura CDP endpoint
+    is reachable the day fetch runs through it (the rendered page body goes
+    through the fetch layer's payload parsing unchanged). When the endpoint
+    is unreachable this logs clearly and falls back to the HTTP JSON path /
+    plain Chromium per the resolved transport name - never a crash.
+    """
+    preferred = getattr(args, "transport", None)
+    name = resolve_transport(preferred)
+    if name == OBSCURA and cdp_endpoint_reachable():
+        print(f"  [{origin}] fetch transport: obscura (CDP)", file=sys.stderr)
+        return obscura_transport
+    if name == OBSCURA:
+        # resolve_transport already logged the fallback when no explicit
+        # choice was made; an explicit obscura with a dead endpoint lands
+        # here too and must not silently vanish.
+        print(
+            f"  [{origin}] Obscura CDP endpoint unreachable; "
+            "falling back to the http_json transport", file=sys.stderr,
+        )
+    return None
+
+
 # --- Main recrawl command -----------------------------------------------------
 
 def cmd_recrawl(args: argparse.Namespace) -> int:
@@ -913,10 +947,11 @@ def cmd_recrawl(args: argparse.Namespace) -> int:
         print(f"  Fetching {origin}...", file=sys.stderr)
 
         try:
+            fetch_transport = _select_fetch_transport(args, origin)
             points = fetch_day(
                 watch,
                 spec.departure_date,
-                transport=None,
+                transport=fetch_transport,
                 timeout=args.timeout,
             )
             if not points:
@@ -936,10 +971,11 @@ def cmd_recrawl(args: argparse.Namespace) -> int:
 
             # Return-leg completion: the HTTP payload carries outbound
             # selections only, so the return-leg selection is completed with
-            # the headless-Chromium flow (decision D1) before verification.
-            # Whichever transport yields a verifiable return per itinerary is
-            # the one used; a flow that cannot complete leaves the points
-            # without candidates, and they are filtered out as before.
+            # the browser flow (Obscura by default, plain Chromium as the
+            # documented fallback) before verification. Whichever transport
+            # yields a verifiable return per itinerary is the one used; a
+            # flow that cannot complete leaves the points without candidates,
+            # and they are filtered out as before.
             candidates: list[ReturnLegCandidate] = []
             flow_timeout = getattr(args, "flow_timeout", None) or DEFAULT_FLOW_TIMEOUT_SECONDS
             try:
@@ -949,6 +985,7 @@ def cmd_recrawl(args: argparse.Namespace) -> int:
                     destination=spec.destination,
                     origin=origin,
                     timeout=flow_timeout,
+                    transport=getattr(args, "flow_transport", None),
                 )
                 if candidates:
                     print(f"    Return-leg flow yielded {len(candidates)} candidate(s) for {origin}", file=sys.stderr)

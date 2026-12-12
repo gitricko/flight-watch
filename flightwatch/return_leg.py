@@ -3,16 +3,19 @@ verifiable.
 
 Google Flights' round-trip HTTP query answers with outbound-selection
 itineraries only - the return-leg selection lives behind a second page
-interaction (decision D1's headless-Chromium fallback). This module performs
-that interaction:
+interaction. This module performs that interaction in a browser, defaulted
+to the Obscura stealth transport (`flightwatch.obscura`, CDP over
+`connect_over_cdp`) with plain headless Chromium kept as the documented
+fallback:
 
-1. Load the same `q=` round-trip search in headless Chromium.
+1. Load the same `q=` round-trip search in the browser (Obscura by default).
 2. Activate the first outbound result (keyboard activation: the results list
    sits under an overlay that intercepts pointer clicks).
 3. Wait for the return-selection step the SPA performs client-side. The
    selection is served by the page's own `FlightsFrontendService/
-   GetShoppingResults` batchexecute call; the transport captures that
-   response and parses it with the fetch layer's leg helpers.
+   GetShoppingResults` batchexecute call; the flow captures that response
+   through the browser's own network layer and parses it with the fetch
+   layer's leg helpers.
 4. Return the verified return-leg records (`ReturnLegCandidate`s), or an
    empty list when the flow cannot be completed.
 
@@ -31,6 +34,7 @@ relaxes the contract.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import time
@@ -43,6 +47,15 @@ from .fetch import (
     LegInfo,
     _itinerary_legs,
     _leg_info,
+)
+from .obscura import (
+    CHROMIUM,
+    OBSCURA,
+    connect_obscura_over_cdp,
+    cdp_endpoint_reachable,
+    ensure_no_bot_check,
+    handle_consent_interstitial,
+    resolve_transport,
 )
 
 # How long the browser flow may take in total, per origin.
@@ -207,12 +220,74 @@ def parse_return_candidates(body: str, destination: str, origin: str) -> list[Re
 
 
 def _launch_browser(pw):
-    """Launch headless Chromium, trying the bundled browser then the system one."""
+    """Launch headless Chromium, trying the bundled browser then the system one.
+
+    When neither browser exists the failure is a ReturnFlowError like any
+    other un-runnable flow - never a bare crash the caller cannot classify.
+    """
     args = ["--no-sandbox", "--disable-dev-shm-usage"]
     try:
         return pw.chromium.launch(headless=True, args=args)
     except Exception:
-        return pw.chromium.launch(headless=True, args=args, executable_path="/usr/bin/chromium")
+        try:
+            return pw.chromium.launch(headless=True, args=args, executable_path="/usr/bin/chromium")
+        except Exception as exc:
+            raise ReturnFlowError(
+                f"no usable Chromium browser in this environment: {exc}"
+            ) from exc
+
+
+def _open_obscura_browser(pw):
+    """Connect to the local Obscura CDP endpoint, or raise FetchError."""
+    return connect_obscura_over_cdp(pw)
+
+
+def _open_cdp_page(browser, capture: list[str], progress=None):
+    """A page on the CDP connection, with the service-response capture wired.
+
+    Obscura serves its own CDP sessions, so responses to the page's XHRs
+    (including the FlightsFrontendService batchexecute call that carries the
+    return selection) are captured here and parsed exactly as the
+    Playwright-launched Chromium path captures them.
+    """
+    try:
+        context = browser.contexts[0] if browser.contexts else browser.new_context()
+        page = context.new_page()
+    except Exception:
+        # Some CDP endpoints expose only the launch context.
+        page = browser.new_page()
+
+    def on_response(resp):
+        if "FlightsFrontendService" not in resp.url:
+            return
+        try:
+            body = _cdp_response_body(page, resp)
+        except Exception:
+            return
+        if body and len(body) > 200:
+            capture.append(body)
+        elif progress:
+            progress(
+                "a FlightsFrontendService response was seen but its body "
+                "could not be read over CDP"
+            )
+
+    page.on("response", on_response)
+    return page
+
+
+def _cdp_response_body(page, resp):
+    """The body of a captured response.
+
+    Obscura serves a standard CDP endpoint; the response event carries the
+    URL and Playwright can read the body through the CDP connection. When
+    the body cannot be read the capture simply misses that response - the
+    wait-for-candidate loop then reloads and retries, never guessing.
+    """
+    try:
+        return resp.text()
+    except Exception:
+        return ""
 
 
 def complete_return_selection(
@@ -222,22 +297,30 @@ def complete_return_selection(
     timeout: float = DEFAULT_FLOW_TIMEOUT_SECONDS,
     browser_factory: Callable[..., Any] | None = None,
     progress: Callable[[str], None] | None = None,
+    transport: str | None = None,
 ) -> list[ReturnLegCandidate]:
     """Run the return-leg selection flow and return its candidates.
 
     `url` is the Google Flights `q=` search URL for the round trip. Returns
     the parsed return-leg candidates; an empty list means the flow completed
     but carried no verifiable return selection (the caller must then filter
-    the itinerary out). A flow that cannot run at all (no browser, dead page)
-    raises ReturnFlowError.
+    the itinerary out). A flow that cannot run at all (no browser, dead page,
+    persistent consent wall, bot-check page) raises ReturnFlowError.
+
+    The browser transport defaults to Obscura (CDP over
+    `connect_over_cdp`); when its endpoint is unreachable the flow falls back
+    to plain headless Chromium with a clear log line. An explicit `transport`
+    (or FLIGHTWATCH_TRANSPORT) picks one; FLIGHTWATCH_FLOW_TRANSPORT=chromium
+    forces the fallback path.
     """
     try:
-        from playwright.sync_api import sync_playwright
+        from playwright import sync_api as _sync_api
     except ImportError as exc:
         raise ReturnFlowError(
             "playwright is not installed; the return-leg selection cannot be "
             "completed in this environment"
         ) from exc
+    sync_playwright = _sync_api.sync_playwright
 
     captured: list[str] = []
     deadline = time.monotonic() + timeout
@@ -245,27 +328,29 @@ def complete_return_selection(
     with sync_playwright() as pw:
         if browser_factory is not None:
             browser = browser_factory(pw)
+            page = _new_context_page(browser, captured)
         else:
-            browser = _launch_browser(pw)
-        try:
-            ctx = browser.new_context(
-                user_agent=_UA,
-                locale="en-US",
-                viewport={"width": 1440, "height": 2400},
+            chosen = resolve_transport(
+                transport if transport is not None else os.environ.get("FLIGHTWATCH_FLOW_TRANSPORT")
             )
-            ctx.add_cookies([{"name": "SOCS", "value": "CAI", "domain": ".google.com", "path": "/"}])
-            page = ctx.new_page()
-
-            def on_response(resp):
-                if "FlightsFrontendService" in resp.url:
-                    try:
-                        body = resp.text()
-                    except Exception:
-                        return
-                    if body and len(body) > 200:
-                        captured.append(body)
-
-            page.on("response", on_response)
+            browser = None
+            page = None
+            if chosen == OBSCURA and cdp_endpoint_reachable():
+                try:
+                    browser = _open_obscura_browser(pw)
+                    page = _open_cdp_page(browser, captured, progress)
+                except FetchError as exc:
+                    print(
+                        f"flightwatch.return_leg: Obscura flow unavailable ({exc}); "
+                        "falling back to plain chromium",
+                        file=sys.stderr,
+                    )
+                    browser = None
+                    page = None
+            if page is None:
+                browser = _launch_browser(pw)
+                page = _new_context_page(browser, captured)
+        try:
             page.goto(url, wait_until="domcontentloaded", timeout=60000)
 
             # Google sometimes answers with an sgsync redirect (a sync hop
@@ -273,15 +358,10 @@ def complete_return_selection(
             # for it to settle and reload once when it does.
             _settle_sgsync(page, deadline)
 
-            # The consent wall sometimes appears even with the SOCS cookie.
-            for btn_text in ("Accept all", "I agree"):
-                try:
-                    btn = page.locator(f'button:has-text("{btn_text}")').first
-                    if btn.count() > 0 and btn.is_visible():
-                        btn.click()
-                        break
-                except Exception:
-                    pass
+            # The consent interstitial is handled explicitly: a persistent
+            # wall or a bot-check page is a flow failure, never empty results.
+            handle_consent_interstitial(page)
+            ensure_no_bot_check(page)
 
             # Wait for the outbound results to render and activate the first
             # one, as one retryable step. The first answer is sometimes a
@@ -293,10 +373,17 @@ def complete_return_selection(
             # activated with the keyboard.
             activated = False
             last_exc: str = "the results never rendered"
+            bot_checked = False
             while time.monotonic() < deadline and not activated:
                 try:
                     if not _wait_for(page, lambda: page.locator(_SELECT_SELECTOR).count() > 0,
                                      min(time.monotonic() + 30, deadline)):
+                        # A consent wall or bot-check page that persists is a
+                        # flow failure, never an empty-results answer.
+                        if not bot_checked:
+                            bot_checked = True
+                            handle_consent_interstitial(page)
+                            ensure_no_bot_check(page)
                         last_exc = "the Google Flights results never rendered"
                         page.goto(url, wait_until="domcontentloaded", timeout=60000)
                         _settle_sgsync(page, deadline)
@@ -305,10 +392,17 @@ def complete_return_selection(
                     page.locator(_SELECT_SELECTOR).first.focus(timeout=10000)
                     page.keyboard.press("Enter")
                     activated = True
+                except FetchError:
+                    raise
                 except Exception as exc:
                     last_exc = str(exc)
                     time.sleep(1)
             if not activated:
+                try:
+                    handle_consent_interstitial(page)
+                    ensure_no_bot_check(page)
+                except FetchError:
+                    raise
                 raise ReturnFlowError(f"could not complete the outbound selection: {last_exc}")
 
             # The SPA then fetches the return selection via its own service
@@ -326,7 +420,33 @@ def complete_return_selection(
                     candidates.extend(parse_return_candidates(body, destination, origin))
             return candidates
         finally:
-            browser.close()
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+
+def _new_context_page(browser, captured: list[str]):
+    """A fresh browser context + page with the service-response capture wired."""
+    ctx = browser.new_context(
+        user_agent=_UA,
+        locale="en-US",
+        viewport={"width": 1440, "height": 2400},
+    )
+    ctx.add_cookies([{"name": "SOCS", "value": "CAI", "domain": ".google.com", "path": "/"}])
+    page = ctx.new_page()
+
+    def on_response(resp):
+        if "FlightsFrontendService" in resp.url:
+            try:
+                body = resp.text()
+            except Exception:
+                return
+            if body and len(body) > 200:
+                captured.append(body)
+
+    page.on("response", on_response)
+    return page
 
 
 def _settle_sgsync(page, deadline: float) -> None:

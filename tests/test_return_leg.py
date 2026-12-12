@@ -167,5 +167,87 @@ class CompleteReturnSelectionTests(unittest.TestCase):
                 complete_return_selection("https://example.com", "SFO", "FRA", timeout=1)
 
 
+class _FakePlaywright:
+    """A sync_playwright stand-in that records which browser path ran."""
+
+    def __init__(self, connect_raises: Exception | None = None):
+        self.calls: list[str] = []
+        self._connect_raises = connect_raises
+        self.chromium = self
+
+    def connect_over_cdp(self, url, timeout=None):
+        self.calls.append(f"connect_over_cdp:{url}")
+        if self._connect_raises is not None:
+            raise self._connect_raises
+        raise AssertionError("connect should not succeed in these tests")
+
+    def launch(self, headless=None, args=None, executable_path=None):
+        self.calls.append("launch")
+        raise RuntimeError("no chromium in the offline test environment")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class FlowTransportSelectionTests(unittest.TestCase):
+    """The flow's browser choice: obscura default, chromium fallback."""
+
+    def test_explicit_chromium_skips_the_cdp_probe(self):
+        # transport="chromium" must go straight to the launch path; the
+        # resolution never asks Obscura.
+        with mock.patch("flightwatch.return_leg.resolve_transport", return_value="chromium") as rt, \
+             mock.patch("flightwatch.return_leg.cdp_endpoint_reachable") as reach, \
+             mock.patch("playwright.sync_api.sync_playwright") as sp:
+            pw = _FakePlaywright()
+            sp.return_value.__enter__ = lambda self: pw
+            sp.return_value.__exit__ = lambda self, *a: False
+            with self.assertRaises(ReturnFlowError):
+                complete_return_selection("https://example.com", "SFO", "FRA",
+                                          timeout=0.1, transport="chromium")
+        reach.assert_not_called()
+        self.assertEqual(pw.calls.count("launch"), 2)  # bundled + system path
+
+    def test_unreachable_cdp_falls_back_to_chromium(self):
+        # Obscura chosen but the endpoint dead: a clear fallback to the
+        # launched chromium browser, never a crash.
+        with mock.patch("flightwatch.return_leg.resolve_transport", return_value="obscura"), \
+             mock.patch("flightwatch.return_leg.cdp_endpoint_reachable", return_value=False), \
+             mock.patch("playwright.sync_api.sync_playwright") as sp:
+            pw = _FakePlaywright()
+            sp.return_value.__enter__ = lambda self: pw
+            sp.return_value.__exit__ = lambda self, *a: False
+            with self.assertRaises(ReturnFlowError):
+                complete_return_selection("https://example.com", "SFO", "FRA", timeout=0.1)
+        self.assertIn("launch", pw.calls)
+
+    def test_obscura_connect_failure_falls_back_to_chromium(self):
+        # The endpoint answers the probe but refuses the CDP connection:
+        # the flow still falls back rather than dying.
+        with mock.patch("flightwatch.return_leg.resolve_transport", return_value="obscura"), \
+             mock.patch("flightwatch.return_leg.cdp_endpoint_reachable", return_value=True), \
+             mock.patch("playwright.sync_api.sync_playwright") as sp:
+            pw = _FakePlaywright(connect_raises=Exception("refused"))
+            sp.return_value.__enter__ = lambda self: pw
+            sp.return_value.__exit__ = lambda self, *a: False
+            with self.assertRaises(ReturnFlowError):
+                complete_return_selection("https://example.com", "SFO", "FRA", timeout=0.1)
+        self.assertIn("launch", pw.calls)
+
+    def test_browser_factory_path_is_unchanged(self):
+        # An injected browser_factory keeps driving the flow verbatim.
+        launched = []
+
+        def factory(pw):
+            launched.append(pw)
+            raise RuntimeError("factory browser is dead")
+
+        with self.assertRaises(Exception):
+            complete_return_selection("https://example.com", "SFO", "FRA",
+                                      timeout=0.1, browser_factory=factory)
+
+
 if __name__ == "__main__":
     unittest.main()

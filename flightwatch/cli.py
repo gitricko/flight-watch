@@ -586,7 +586,13 @@ def build_parser() -> argparse.ArgumentParser:
     recrawl.add_argument("--spec", required=True, help="JSON spec file for the saved trip")
     recrawl.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     recrawl.add_argument("--flow-timeout", type=float, default=None,
-                         help="max seconds for the headless-Chromium return-leg flow per origin")
+                         help="max seconds for the browser return-leg flow per origin")
+    recrawl.add_argument("--transport", default=None, choices=("http_json", "chromium", "obscura"),
+                         help="browser transport (default: obscura when its CDP endpoint is reachable, "
+                              "plain chromium/http_json otherwise; also FLIGHTWATCH_TRANSPORT)")
+    recrawl.add_argument("--flow-transport", default=None, choices=("chromium", "obscura"),
+                         help="transport for the return-leg browser flow (default: obscura with "
+                              "chromium fallback; also FLIGHTWATCH_FLOW_TRANSPORT)")
     recrawl.set_defaults(func=cmd_recrawl)
 
     return parser
