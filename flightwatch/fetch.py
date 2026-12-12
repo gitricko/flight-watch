@@ -30,6 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any, Callable, Iterable
 
 from .prices import PricePoint, utcnow_iso
@@ -440,9 +441,9 @@ def _leg_clock(leg: Any) -> tuple[str, str, str] | None:
     ]
     if len(dates) < 2 or len(clocks) < 2:
         return None
-    dep_date = "%04d-%02d-%02d" % tuple(dates[0])
-    dep_at = "%02d:%02d" % tuple(clocks[0])
-    arr_at = "%02d:%02d" % tuple(clocks[1])
+    dep_date = f"{dates[0][0]:04d}-{dates[0][1]:02d}-{dates[0][2]:02d}"
+    dep_at = f"{clocks[0][0]:02d}:{clocks[0][1]:02d}"
+    arr_at = f"{clocks[1][0]:02d}:{clocks[1][1]:02d}"
     return dep_date, dep_at, arr_at
 
 
@@ -778,7 +779,7 @@ def layover_minutes_between_legs(legs: list[LegInfo]) -> int | None:
     if len(legs) == 1:
         return 0
     worst = 0
-    for prev, nxt in zip(legs, legs[1:]):
+    for prev, nxt in pairwise(legs):
         if not prev.date or not prev.arrive_time or not nxt.date or not nxt.depart_time:
             return None
         try:

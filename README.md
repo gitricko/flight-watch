@@ -371,7 +371,9 @@ python3 -m flightwatch.cli recrawl --spec /path/to/spec.json
 
 This writes two files to `out_dir`:
 - `report-YYYY-MM-DD.md` — the dated snapshot with a ranked table of all
-  itineraries matching the filters, plus direct-vs-1-stop callouts.
+  itineraries matching the filters, plus direct-vs-1-stop callouts, the
+  return-verification warning, and the filtered-out itineraries with their
+  reasons (see "How it works" below).
 - `price-history.md` — regenerated on every run from ALL dated reports present
   (including an undated `report.md` as day 0). Shows per-itinerary price on
   each dated day, day-over-day delta, cumulative delta vs day 0, and a verdict

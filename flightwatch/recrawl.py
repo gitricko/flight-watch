@@ -6,10 +6,12 @@ origins/destination/dates/cabin/passengers/filters) and:
 1. Runs one fetch per origin through the existing fetch layer (reuse Watch +
    URL builder, with the date window pinned to the spec's fixed dates via
    min_stay_days).
-2. Writes a dated report `report-YYYY-MM-DD.md` with the same ranked-table
-   shape as the day-0 report: caption, ranked table (rank, origin, routing,
-   layover, airlines+flight numbers, journey time, per-ticket price, pax-scaled
-   total, booking URL), direct-vs-1stop callouts, and filtered-out-rows record.
+2. Writes a dated report `report-YYYY-MM-DD.md`: caption, ranked table (rank,
+   origin, outbound routing + layover + airlines/flight numbers, return
+   routing + layover + airlines/flight numbers, journey time, per-ticket
+   price, pax-scaled total, booking URL), direct-vs-1stop callouts, a Warnings
+   section (how many prices lacked return-leg verification), and the
+   filtered-out itineraries with their reasons.
 3. Regenerates `price-history.md` in the same out_dir from ALL dated reports
    present (day-0 `report.md` or dated `report-YYYY-MM-DD.md`): per itinerary
    key (origin, stop-city-or-DIRECT, marketing flight numbers) - first-seen
@@ -46,6 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .fareguard import FareGuard, screen
 from .fetch import (
     DEFAULT_TIMEOUT_SECONDS,
     FetchError,
@@ -58,9 +61,8 @@ from .fetch import (
     layover_minutes_between_legs,
     register_transport,
 )
-from .fareguard import FareGuard, screen
 from .prices import PricePoint
-from .watch import Watch, DateWindow, StopPolicy, AlertRule, Delivery
+from .watch import AlertRule, DateWindow, Delivery, StopPolicy, Watch
 
 # How long to sleep between per-origin fetches to be polite.
 INTER_ORIGIN_SLEEP_SECONDS = 2.0
