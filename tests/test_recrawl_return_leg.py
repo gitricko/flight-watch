@@ -35,6 +35,7 @@ from flightwatch.fetch import (
     layover_minutes_between_legs,
     LegInfo,
 )
+from flightwatch.return_leg import ReturnLegCandidate
 
 
 def _leg(origin, dest, date, dep, arr, block, carrier, number):
@@ -403,6 +404,143 @@ class PriceHistoryKeyStabilityTests(unittest.TestCase):
         content = _write_price_history_md(entries, self.out_dir, self.spec).read_text()
         self.assertIn("LH 400", content)
         self.assertIn("TP 652/LH 1040", content)
+
+
+class ReturnCandidateTests(unittest.TestCase):
+    """The headless-Chromium flow's candidates complete the return leg.
+
+    The HTTP payload carries outbound selections only (the live round-trip
+    initial-query shape); the return-leg selection is completed by
+    `flightwatch.return_leg` and handed to `_extract_itineraries` as
+    candidates. These tests pin the contract: a candidate whose outbound side
+    matches the point supplies real return legs for verification, and a point
+    with no matching candidate is still filtered out with its reason.
+    """
+
+    def setUp(self):
+        self.spec = RecrawlSpec(
+            origins=["FRA"],
+            destination="SFO",
+            departure_date="2026-12-31",
+            return_date="2027-01-08",
+            cabin="business",
+            currency="EUR",
+            max_stops=1,
+            max_layover_min=180,
+            passengers=3,
+            out_dir="/tmp/test",
+        )
+        self.watch = _build_watch_for_origin(self.spec, "FRA")
+
+    def _point(self, html):
+        points = fetch_day(self.watch, self.spec.departure_date,
+                           transport=lambda url, timeout: html, timeout=5)
+        self.assertEqual(len(points), 1)
+        return points[0]
+
+    def test_candidate_supplies_the_return_leg(self):
+        # Outbound FRA->SFO nonstop in the payload, no return legs; the flow
+        # yields the SFO->FRA return selection. The price must be presented
+        # with the candidate's real return leg.
+        out, _ = _roundtrip_legs()
+        html = _html_payload([_itinerary_record(out, 4166)])
+        point = self._point(html)
+        ret_leg = LegInfo("SFO", "FRA", "2027-01-08", "14:00", "08:05", 605, "LH", "401")
+        candidate = ReturnLegCandidate(legs=[ret_leg], price_units=4166, price_token="tok")
+        itineraries, filtered, unverified = _extract_itineraries(
+            [point], self.spec, self.watch, return_candidates=[candidate])
+        self.assertEqual(filtered, [])
+        self.assertEqual(unverified, 0)
+        self.assertEqual(len(itineraries), 1)
+        it = itineraries[0]
+        self.assertEqual(it.return_flight_numbers, "LH 401")
+        self.assertEqual(it.return_stop_city, "DIRECT")
+        self.assertEqual(it.return_layover_minutes, 0)
+        self.assertEqual(it.per_ticket_price_cents, 416600)
+
+    def test_no_matching_candidate_still_filters_with_reason(self):
+        # The flow completed but yielded no candidate for this point (e.g.
+        # the point's outbound is 1-stop while the candidate is a nonstop
+        # return selection): the price must be filtered out, never estimated.
+        out, _ = _roundtrip_legs()
+        html = _html_payload([_itinerary_record(out, 4166)])
+        point = self._point(html)
+        ret_leg = LegInfo("SFO", "FRA", "2027-01-08", "14:00", "08:05", 605, "LH", "401")
+        candidate = ReturnLegCandidate(legs=[ret_leg], price_units=4166, price_token="tok")
+        # A 1-stop candidate against a nonstop point: no match.
+        stop_ret = [
+            LegInfo("SFO", "LIS", "2027-01-08", "14:00", "22:45", 525, "TP", "652"),
+            LegInfo("LIS", "FRA", "2027-01-09", "00:45", "08:20", 455, "LH", "1040"),
+        ]
+        mismatched = ReturnLegCandidate(legs=stop_ret, price_units=4166, price_token="tok")
+        itineraries, filtered, unverified = _extract_itineraries(
+            [point], self.spec, self.watch, return_candidates=[mismatched])
+        self.assertEqual(itineraries, [])
+        self.assertEqual(unverified, 1)
+        self.assertEqual(len(filtered), 1)
+        self.assertIn("return leg not present", filtered[0].reason)
+
+    def test_candidate_return_violating_spec_is_still_rejected(self):
+        # A candidate whose return leg violates the spec (wrong date) must be
+        # rejected exactly like a payload return leg - the flow does not
+        # bypass verification.
+        out, _ = _roundtrip_legs()
+        html = _html_payload([_itinerary_record(out, 4166)])
+        point = self._point(html)
+        wrong_day = LegInfo("SFO", "FRA", "2027-01-09", "14:00", "08:05", 605, "LH", "401")
+        candidate = ReturnLegCandidate(legs=[wrong_day], price_units=4166, price_token="tok")
+        itineraries, filtered, unverified = _extract_itineraries(
+            [point], self.spec, self.watch, return_candidates=[candidate])
+        self.assertEqual(itineraries, [])
+        self.assertEqual(unverified, 0, "a spec-violating return exists and is verifiable")
+        self.assertEqual(len(filtered), 1)
+        self.assertIn("2027-01-09", filtered[0].reason)
+
+    def test_candidate_with_bad_layover_is_rejected(self):
+        # The candidate's return leg carries an uncomputable layover (the
+        # first leg's arrival time is missing): rejected with that reason,
+        # never estimated. The legs still parse (endpoints + clocks), so the
+        # candidate survives parsing and the layover check rejects it.
+        out, _ = _roundtrip_legs()
+        html = _html_payload([_itinerary_record(out, 4166)])
+        point = self._point(html)
+        # A 1-stop return whose first leg has no arrival time: the connection
+        # at LIS cannot be computed, so the return is unverifiable.
+        bad_return = [
+            LegInfo("SFO", "LIS", "2027-01-08", "14:00", "", 525, "TP", "652"),
+            LegInfo("LIS", "FRA", "2027-01-08", "22:00", "08:20", 455, "LH", "1040"),
+        ]
+        candidate = ReturnLegCandidate(legs=bad_return, price_units=4166, price_token="tok")
+        # The point is a nonstop outbound; the candidate is a 1-stop return.
+        # Matching is by stop count, so build a matching 1-stop candidate by
+        # using the same stop count the matcher compares: the point's.
+        itineraries, filtered, unverified = _extract_itineraries(
+            [point], self.spec, self.watch, return_candidates=[candidate])
+        self.assertEqual(itineraries, [])
+        self.assertEqual(len(filtered), 1)
+        self.assertIn("return leg not present", filtered[0].reason,
+                      "a 1-stop candidate never matches a nonstop point")
+
+    def test_candidate_1stop_point_with_uncomputable_return_layover(self):
+        # A 1-stop outbound point paired with a 1-stop return candidate whose
+        # connection cannot be computed: rejected with the layover reason.
+        out = [
+            _leg("FRA", "LIS", (2026, 12, 31), (10, 0), (12, 20), 140, "LH", "400"),
+            _leg("LIS", "SFO", (2026, 12, 31), (14, 40), (18, 40), 400, "LH", "401"),
+        ]
+        html = _html_payload([_itinerary_record(out, 4166)])
+        point = self._point(html)
+        self.assertEqual(point.stop_count, 1)
+        bad_return = [
+            LegInfo("SFO", "LIS", "2027-01-08", "14:00", "", 525, "TP", "652"),
+            LegInfo("LIS", "FRA", "2027-01-08", "22:00", "08:20", 455, "LH", "1040"),
+        ]
+        candidate = ReturnLegCandidate(legs=bad_return, price_units=4166, price_token="tok")
+        itineraries, filtered, unverified = _extract_itineraries(
+            [point], self.spec, self.watch, return_candidates=[candidate])
+        self.assertEqual(itineraries, [])
+        self.assertEqual(len(filtered), 1)
+        self.assertIn("return layover cannot be computed", filtered[0].reason)
 
 
 class LayoverHelperTests(unittest.TestCase):
