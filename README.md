@@ -62,12 +62,15 @@ flightwatch/            the package
   watch.py              watch model + config parsing (YAML subset / JSON)
   prices.py             PricePoint - the one value every layer passes around
   fetch.py              fetch(watch) -> PricePoint[]  +  canary_fetch
+  obscura.py            Obscura browser transport (CDP) - the default browser
   fareguard.py          the fare guard: refuse placeholder fares, quarantine them
+  return_leg.py         the return-leg browser flow (Obscura default)
   store.py              append-only SQLite price history + quarantine table
   alerts.py             alert engine + the two delivery channels
   cli.py                poll / canary / smoke / summary / alerts / clear / check
   poll-loop.sh          the shipped 6h poll loop
   __main__.py           python3 -m flightwatch ...
+tools/install-obscura.sh  downloads + verifies the pinned Obscura release
 watches/fra-sfo.yaml    watch #1
 tests/                  offline unit tests (stubbed fetch, recorded payloads)
 data/prices.db          SQLite store (gitignored, created on first poll)
@@ -102,7 +105,7 @@ reads as an error, never as a silent default. `schema_version: 1`.
 | `delivery.captain_hold_task` | no | `flightwatch-alert-<watch_id>` | the backlog task id the reminder is held under |
 | `delivery.summary_file` | no | unset | persistent monitor summary the captain reads directly; relative paths resolve against the repo root |
 | `source` | no | `google_flights` | the fare source name |
-| `transport` | no | `http_json` | `http_json` now; `chromium` slots in for D1 without caller changes |
+| `transport` | no | `http_json` | `http_json`, `chromium`, or `obscura` (the default browser transport when its CDP endpoint is reachable; see "Browser transports") |
 | `interval_hours` | no | `6` | the poll cadence |
 | `airlines` | no | `[]` | forward-compatible: preferred carriers (later availability watch) |
 | `depart_after`, `depart_before`, `return_after`, `return_before` | no | `""` | forward-compatible: explicit date bounds (later watch) |
@@ -146,10 +149,55 @@ before it counts as a fetch error; a *full* window of 90 days completes in
 roughly 2-3 minutes, far inside the 6-hour cadence.
 
 The interface is `fetch(watch) -> list[PricePoint]` plus
-`register_transport(name, fn)`, so the headless-Chromium fallback of
-decision D1 registers as `transport: chromium` without touching any caller.
-Every live probe goes through one transport with an explicit timeout - no
-unbounded network calls.
+`register_transport(name, fn)`, so browser transports register without
+touching any caller. Every live probe goes through one transport with an
+explicit timeout - no unbounded network calls.
+
+## Browser transports: Obscura default, plain Chromium fallback
+
+Google answers some datacenter IPs with a consent interstitial (a redirect to
+consent.google.com) and bot-check pages instead of the search results -
+verified live on 2026-12-12 against the FRA→SFO New Year search: plain
+headless Chromium was walled, while [Obscura](https://github.com/h4ckf0r0day/obscura)
+(Apache-2.0), a headless stealth browser exposing a standard CDP endpoint,
+rendered the real page after a consent click (11 results, cheapest from
+EUR 3,150, no captcha). Obscura is therefore the **default browser transport**
+for the recrawl fetch and the return-leg flow; `flightwatch/obscura.py`
+drives it with Playwright's `connect_over_cdp` and handles the consent
+interstitial explicitly - a persistent interstitial or a bot-check page is a
+flow failure (a `FetchError`/`ReturnFlowError`), never empty results.
+
+### Installing Obscura (pinned to v0.2.9)
+
+The binary is never committed. `tools/install-obscura.sh` downloads the
+pinned release for the host arch (`aarch64-linux-stealth` or
+`x86_64-linux-stealth`) into `.tools/obscura/` (gitignored), verifies it runs
+(`obscura --version`), and can start the CDP server:
+
+```sh
+tools/install-obscura.sh install          # download + verify (v0.2.9)
+tools/install-obscura.sh serve            # obscura serve --stealth --port 9333
+```
+
+`OBSCURA_VERSION`, `OBSCURA_HOME`, and `OBSCURA_PORT` override the defaults.
+Playwright (`pip install playwright`) is the client; no browser download is
+needed for the Obscura path.
+
+### Selection and fallback
+
+- Default: `obscura` when its CDP endpoint answers a `/json/version` probe
+  (`FLIGHTWATCH_OBSCURA_CDP_URL`, default `http://127.0.0.1:9333`).
+- Fallback: when the endpoint is unreachable the flow logs clearly and falls
+  back to plain headless Chromium (the return-leg flow) or the HTTP JSON path
+  (the day fetch) - never a crash.
+- Force either path with `FLIGHTWATCH_TRANSPORT=http_json|chromium|obscura`
+  (watch config `transport:` and the recrawl `--transport` flag), or
+  `FLIGHTWATCH_FLOW_TRANSPORT` / `recrawl --flow-transport` for the
+  return-leg flow alone.
+
+The verify-or-reject contract is unchanged by any transport: verified returns
+are presented, unverifiable returns are filtered out with a concrete reason,
+and no flight number, carrier, or layover is ever synthesized.
 
 ## Store
 
@@ -412,10 +460,13 @@ This writes two files to `out_dir`:
   leg cannot be verified is filtered out with a recorded reason and counted
   in a report-level warning - never estimated. Note: Google Flights' round-trip
   initial query returns outbound-selection itineraries only; the return-leg
-  selection lives behind a second page step this HTTP transport does not
-  perform, so in practice every initial-query price is rejected as an
-  unverifiable return until the payload carries return legs (the verification
-  then applies unchanged).
+  selection lives behind a second page step the HTTP transport does not
+  perform. That step is completed by the browser flow in
+  `flightwatch/return_leg.py` - Obscura (CDP) by default, plain headless
+  Chromium as the documented fallback (see "Browser transports") - whose
+  captured `FlightsFrontendService` response supplies the real return legs.
+  A price still without a verifiable return after the flow is rejected as an
+  unverifiable return.
 - The ranked table shows both legs: outbound routing + layover + flight
   numbers, and return routing + layover + flight numbers.
 - Stable itinerary key for joining across days: (origin, stop-city-or-DIRECT,
