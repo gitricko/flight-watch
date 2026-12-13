@@ -291,11 +291,6 @@ def connect_obscura_over_cdp(pw, base_url: str | None = None):
 # --- the fetch-layer transport ------------------------------------------------
 
 
-def _extract_chunk(html: str, name: str) -> str:
-    from .fetch import _extract_chunk as _impl
-    return _impl(html, name)
-
-
 def obscura_transport(url: str, timeout: float) -> str:
     """Fetch a URL as a rendered page body through Obscura over CDP.
 
@@ -317,7 +312,10 @@ def obscura_transport(url: str, timeout: float) -> str:
         page = context.new_page()
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=max(timeout, 60.0) * 1000)
-            handle_consent_interstitial(page)
+            # The consent dialog renders seconds after DOMContentLoaded and
+            # after a redirect chain that can eat a short budget; give it a
+            # fixed, generous window - a wall that never clears still fails.
+            handle_consent_interstitial(page, timeout=30.0)
             ensure_no_bot_check(page)
             html = page.content()
             return html
