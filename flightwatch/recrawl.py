@@ -77,6 +77,7 @@ from .return_leg import (
     DEFAULT_FLOW_TIMEOUT_SECONDS,
     ReturnFlowError,
     ReturnLegCandidate,
+    ReturnThrottledError,
     complete_return_selection,
 )
 from .watch import AlertRule, DateWindow, Delivery, StopPolicy, Watch
@@ -989,6 +990,9 @@ def cmd_recrawl(args: argparse.Namespace) -> int:
                 )
                 if candidates:
                     print(f"    Return-leg flow yielded {len(candidates)} candidate(s) for {origin}", file=sys.stderr)
+            except ReturnThrottledError as exc:
+                print(f"    Return-leg flow throttled for {origin}: {exc} "
+                      "(transient throttle, fares stay unverified)", file=sys.stderr)
             except ReturnFlowError as exc:
                 print(f"    Return-leg flow unavailable for {origin}: {exc}", file=sys.stderr)
 

@@ -183,6 +183,32 @@ tools/install-obscura.sh serve            # obscura serve --stealth --port 9333
 Playwright (`pip install playwright`) is the client; no browser download is
 needed for the Obscura path.
 
+### Running through a residential proxy
+
+Google throttles datacenter IPs to bot-check pages often; a residential
+endpoint (a home-ISP SOCKS5 proxy) clears the front door. Obscura takes the
+endpoint on its command line - flightwatch never sees or stores the
+credential, so nothing proxy-related is ever committed:
+
+```sh
+# Start the CDP server through the residential endpoint (credentials stay
+# in the environment of this command, not in any repo file):
+OBSCURA_PROXY="socks5://USER:PASS@HOST:PORT" tools/install-obscura.sh serve
+# ...or equivalently, straight through Obscura:
+.tools/obscura/obscura serve --stealth --port 9333 --proxy "socks5://USER:PASS@HOST:PORT"
+
+# Then point flightwatch at it:
+FLIGHTWATCH_OBSCURA_CDP_URL=http://127.0.0.1:9333 \
+  python3 -m flightwatch recrawl --spec spec.json --flow-timeout 240
+```
+
+`OBSCURA_PROXY` is passed to `obscura serve` as `--proxy` by
+`tools/install-obscura.sh serve`; it is read from the environment only and is
+never written into the repo, the spec file, or any report. Behind a
+residential proxy every page step is slower, so give the return-leg flow a
+generous `--flow-timeout` (the default is 240s per origin); the flow now
+retries through transient bot-check pages instead of failing the origin.
+
 ### Selection and fallback
 
 - Default: `obscura` when its CDP endpoint answers a `/json/version` probe
@@ -465,8 +491,12 @@ This writes two files to `out_dir`:
   `flightwatch/return_leg.py` - Obscura (CDP) by default, plain headless
   Chromium as the documented fallback (see "Browser transports") - whose
   captured `FlightsFrontendService` response supplies the real return legs.
-  A price still without a verifiable return after the flow is rejected as an
-  unverifiable return.
+  Behind a residential proxy every step is slower and Google throttles often,
+  so the flow waits with a proxy-sized budget and retries through transient
+  bot-check pages (back off briefly, reload, re-select) instead of failing the
+  origin; a throttle that survives the whole `--flow-timeout` budget is
+  reported as a throttle, never as empty results. A price still without a
+  verifiable return after the flow is rejected as an unverifiable return.
 - The ranked table shows both legs: outbound routing + layover + flight
   numbers, and return routing + layover + flight numbers.
 - Stable itinerary key for joining across days: (origin, stop-city-or-DIRECT,

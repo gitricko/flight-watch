@@ -13,6 +13,9 @@
 #   OBSCURA_VERSION   pinned version to install (default 0.2.9)
 #   OBSCURA_HOME      install directory (default <repo>/.tools/obscura)
 #   OBSCURA_PORT      CDP port for `serve` (default 9333)
+#   OBSCURA_PROXY     optional proxy for `serve`, e.g.
+#                     socks5://user:pass@host:port (a residential endpoint).
+#                     Passed on the command line only - never committed.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -93,8 +96,14 @@ do_install() {
 do_serve() {
   local bin="$OBSCURA_HOME/obscura"
   [ -x "$bin" ] || { do_install; bin="$OBSCURA_HOME/obscura"; }
-  echo "starting obscura serve --stealth --port $OBSCURA_PORT (CDP: http://127.0.0.1:$OBSCURA_PORT)"
-  exec "$bin" serve --stealth --port "$OBSCURA_PORT"
+  local proxy_args=()
+  if [ -n "${OBSCURA_PROXY:-}" ]; then
+    proxy_args=(--proxy "$OBSCURA_PROXY")
+    echo "starting obscura serve --stealth --port $OBSCURA_PORT via proxy ${OBSCURA_PROXY%%@*}@<redacted> (CDP: http://127.0.0.1:$OBSCURA_PORT)" >&2
+  else
+    echo "starting obscura serve --stealth --port $OBSCURA_PORT (CDP: http://127.0.0.1:$OBSCURA_PORT)" >&2
+  fi
+  exec "$bin" serve --stealth --port "$OBSCURA_PORT" "${proxy_args[@]}"
 }
 
 case "${1:-install}" in
