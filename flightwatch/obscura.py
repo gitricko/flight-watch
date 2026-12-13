@@ -300,7 +300,9 @@ def connect_obscura_over_cdp(pw, base_url: str | None = None):
 # transient throttle, and the back-off between them. The 2026-12-13 live
 # proxy trial proved a reload clears the sgsync -> sorry/index throttle most
 # of the time; a throttle that survives every attempt is still a flow
-# failure, never empty results.
+# failure, never empty results. Every wait inside the retry loop - goto,
+# consent window, back-off - is clamped to the caller's `timeout` budget so
+# the retries cannot multiply the fetch beyond what the caller allowed.
 FETCH_THROTTLE_ATTEMPTS = 3
 FETCH_THROTTLE_BACKOFF_SECONDS = 5.0
 
@@ -314,7 +316,8 @@ def obscura_transport(url: str, timeout: float) -> str:
     same shape as the HTTP transport. A bot-check page (google.com/sorry/...)
     is a transient throttle: the load is retried with a brief back-off up to
     FETCH_THROTTLE_ATTEMPTS times before the failure is reported - never as
-    empty results.
+    empty results. The retries stay inside `timeout`: every load, consent
+    window, and back-off is clamped to the time remaining in the budget.
     """
     try:
         from playwright.sync_api import sync_playwright
@@ -329,24 +332,28 @@ def obscura_transport(url: str, timeout: float) -> str:
         page = context.new_page()
         try:
             last_exc: FetchError | None = None
+            deadline = time.monotonic() + timeout
             for attempt in range(FETCH_THROTTLE_ATTEMPTS):
-                page.goto(url, wait_until="domcontentloaded", timeout=max(timeout, 60.0) * 1000)
+                remaining = deadline - time.monotonic()
+                goto_ms = min(max(timeout, 60.0), max(remaining, 0.0)) * 1000
+                page.goto(url, wait_until="domcontentloaded", timeout=goto_ms)
                 # The consent dialog renders seconds after DOMContentLoaded
                 # and after a redirect chain that can eat a short budget;
-                # give it a fixed, generous window - a wall that never
-                # clears still fails.
-                handle_consent_interstitial(page, timeout=30.0)
+                # give it a generous window, clamped to the flow budget -
+                # a wall that never clears still fails.
+                handle_consent_interstitial(page, timeout=min(30.0, max(deadline - time.monotonic(), 0.0)))
                 try:
                     ensure_no_bot_check(page)
                 except FetchError as exc:
                     last_exc = exc
                     if attempt + 1 < FETCH_THROTTLE_ATTEMPTS:
+                        backoff = min(FETCH_THROTTLE_BACKOFF_SECONDS, max(deadline - time.monotonic(), 0.0))
                         _log(
                             f"throttled on load (attempt {attempt + 1}/"
                             f"{FETCH_THROTTLE_ATTEMPTS}); backing off "
-                            f"{FETCH_THROTTLE_BACKOFF_SECONDS:.0f}s and retrying"
+                            f"{backoff:.0f}s and retrying"
                         )
-                        time.sleep(FETCH_THROTTLE_BACKOFF_SECONDS)
+                        time.sleep(backoff)
                         continue
                     raise
                 html = page.content()

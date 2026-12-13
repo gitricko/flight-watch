@@ -9,11 +9,10 @@ so the wiring (capture -> parse -> candidates) is tested without a browser.
 """
 
 import json
-import time
 import unittest
 from unittest import mock
 
-from flightwatch.fetch import FetchError, LegInfo, layover_minutes_between_legs
+from flightwatch.fetch import LegInfo, layover_minutes_between_legs
 from flightwatch.return_leg import (
     ReturnFlowError,
     ReturnLegCandidate,
