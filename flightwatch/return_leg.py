@@ -245,10 +245,12 @@ def _open_obscura_browser(pw):
 def _open_cdp_page(browser, capture: list[str], progress=None):
     """A page on the CDP connection, with the service-response capture wired.
 
-    Obscura serves its own CDP sessions, so responses to the page's XHRs
-    (including the FlightsFrontendService batchexecute call that carries the
-    return selection) are captured here and parsed exactly as the
-    Playwright-launched Chromium path captures them.
+    Obscura serves its own CDP sessions, and Playwright's `response.text()`
+    over `connect_over_cdp` cannot always read a cross-process batchexecute
+    body, so the capture goes straight to CDP: a `Network.enable` session
+    reads `FlightsFrontendService` response bodies with
+    `Network.getResponseBody`. The parse is the same as the
+    Playwright-launched Chromium path.
     """
     try:
         context = browser.contexts[0] if browser.contexts else browser.new_context()
@@ -257,6 +259,40 @@ def _open_cdp_page(browser, capture: list[str], progress=None):
         # Some CDP endpoints expose only the launch context.
         page = browser.new_page()
 
+    try:
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("Network.enable")
+    except Exception:
+        cdp = None
+
+    if cdp is not None:
+        def on_cdp_event(event):
+            if event.get("method") != "Network.responseReceived":
+                return
+            params = event.get("params") or {}
+            url = (params.get("response") or {}).get("url", "")
+            if "FlightsFrontendService" not in url:
+                return
+            try:
+                body = cdp.send("Network.getResponseBody",
+                                {"requestId": params.get("requestId", "")})
+            except Exception:
+                return
+            text = body.get("body", "") if isinstance(body, dict) else ""
+            if body and body.get("base64Encoded"):
+                import base64
+                try:
+                    text = base64.b64decode(text).decode("utf-8", errors="replace")
+                except Exception:
+                    text = ""
+            if text and len(text) > 200:
+                capture.append(text)
+
+        cdp.on("event", on_cdp_event)
+        return page
+
+    # Fallback: Playwright's own response events (works on a launched
+    # Chromium; may miss bodies over some CDP endpoints).
     def on_response(resp):
         if "FlightsFrontendService" not in resp.url:
             return
@@ -360,8 +396,8 @@ def complete_return_selection(
 
             # The consent interstitial is handled explicitly: a persistent
             # wall or a bot-check page is a flow failure, never empty results.
-            handle_consent_interstitial(page)
             ensure_no_bot_check(page)
+            _handle_consent(page, deadline)
 
             # Wait for the outbound results to render and activate the first
             # one, as one retryable step. The first answer is sometimes a
@@ -373,17 +409,15 @@ def complete_return_selection(
             # activated with the keyboard.
             activated = False
             last_exc: str = "the results never rendered"
-            bot_checked = False
             while time.monotonic() < deadline and not activated:
                 try:
                     if not _wait_for(page, lambda: page.locator(_SELECT_SELECTOR).count() > 0,
                                      min(time.monotonic() + 30, deadline)):
-                        # A consent wall or bot-check page that persists is a
-                        # flow failure, never an empty-results answer.
-                        if not bot_checked:
-                            bot_checked = True
-                            handle_consent_interstitial(page)
-                            ensure_no_bot_check(page)
+                        # A consent wall or bot-check page that appears (or
+                        # persists) is a flow failure, never an
+                        # empty-results answer.
+                        ensure_no_bot_check(page)
+                        _handle_consent(page, deadline)
                         last_exc = "the Google Flights results never rendered"
                         page.goto(url, wait_until="domcontentloaded", timeout=60000)
                         _settle_sgsync(page, deadline)
@@ -399,7 +433,7 @@ def complete_return_selection(
                     time.sleep(1)
             if not activated:
                 try:
-                    handle_consent_interstitial(page)
+                    _handle_consent(page, deadline)
                     ensure_no_bot_check(page)
                 except FetchError:
                     raise
@@ -447,6 +481,18 @@ def _new_context_page(browser, captured: list[str]):
 
     page.on("response", on_response)
     return page
+
+
+def _handle_consent(page, deadline: float) -> None:
+    """Run consent handling with a budget tied to the flow deadline.
+
+    The consent dialog renders a few seconds after DOMContentLoaded (and
+    after a redirect chain that can eat most of a short timeout), so the
+    budget is the flow's remaining time, capped - a wall that never clears
+    still fails within the cap.
+    """
+    budget = min(30.0, max(5.0, deadline - time.monotonic()))
+    handle_consent_interstitial(page, timeout=budget)
 
 
 def _settle_sgsync(page, deadline: float) -> None:

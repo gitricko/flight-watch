@@ -147,14 +147,37 @@ def _page_is_bot_check(page) -> bool:
     return any(marker in text for marker in _BOT_CHECK_MARKERS)
 
 
+def _find_consent_button(page, btn_text: str):
+    """The first VISIBLE consent button matching `btn_text`, or None.
+
+    Google's consent page renders duplicate buttons (one visible, one
+    hidden) and re-renders them, so visibility is checked across all
+    matches - the first match is not reliably the visible one.
+    """
+    try:
+        loc = page.locator(f'button:has-text("{btn_text}")')
+        n = loc.count()
+    except Exception:
+        return None
+    for i in range(n):
+        try:
+            btn = loc.nth(i)
+            if btn.is_visible():
+                return btn
+        except Exception:
+            continue
+    return None
+
+
 def _click_consent_button(page) -> bool:
     """Click the consent dialog's accept button when one is present."""
     for btn_text in _CONSENT_BUTTONS:
+        btn = _find_consent_button(page, btn_text)
+        if btn is None:
+            continue
         try:
-            btn = page.locator(f'button:has-text("{btn_text}")').first
-            if btn.count() > 0 and btn.is_visible():
-                btn.click()
-                return True
+            btn.click()
+            return True
         except Exception:
             continue
     return False
@@ -175,11 +198,11 @@ def handle_consent_interstitial(page, timeout: float = 15.0) -> None:
     """Get past Google's cookie-consent interstitial, or fail the flow.
 
     Google answers some client IPs with a redirect to consent.google.com
-    before the search page ever renders. This waits briefly for the redirect
-    or the accept button, clicks "Accept all" (or "I agree") when it appears,
-    and waits for the bounce back to a non-consent page. A persistent
-    interstitial raises FetchError: a flow failure is reported as a failure,
-    never treated as empty results.
+    before the search page ever renders. This waits for the wall to appear
+    (the redirect or the accept button can lag the initial render), clicks
+    "Accept all" (or "I agree"), and keeps re-clicking while the wall is up
+    until it clears. A persistent interstitial raises FetchError: a flow
+    failure is reported as a failure, never treated as empty results.
     """
     deadline = time.monotonic() + timeout
     # Wait briefly for the consent state to materialize (the redirect or the
@@ -190,33 +213,50 @@ def handle_consent_interstitial(page, timeout: float = 15.0) -> None:
         min(deadline, time.monotonic() + 5.0),
     )
 
-    if _is_consent_url(page.url) or _consent_button_present(page):
+    while True:
+        on_consent_url = _is_consent_url(page.url)
+        button_up = _consent_button_present(page)
+        if not on_consent_url and not button_up:
+            break  # cleared
+        if not button_up:
+            # On the consent host with no accept button yet (the dialog
+            # re-renders; or a captcha-style interstitial that never shows
+            # one): wait for it while the deadline allows, then fail -
+            # a flow failure, never empty results.
+            if not _wait_for(page, _consent_button_present, deadline):
+                raise FetchError(
+                    "Google's consent interstitial is up but no accept button "
+                    "was clickable; treating this as a flow failure, not empty results"
+                )
+            continue
         if not _click_consent_button(page):
             raise FetchError(
                 "Google's consent interstitial is up but no accept button "
                 "was clickable; treating this as a flow failure, not empty results"
             )
-        if not _wait_for(page, lambda: not _is_consent_url(page.url) and not _consent_button_present(page), deadline):
+        if _wait_for(
+            page,
+            lambda: not _is_consent_url(page.url) and not _consent_button_present(page),
+            min(deadline, time.monotonic() + 4.0),
+        ):
+            continue  # cleared; loop confirms and exits
+        # The click may need a moment (navigation, a second dialog);
+        # loop and re-click while the deadline allows.
+        if time.monotonic() >= deadline:
             raise FetchError(
                 "the Google consent interstitial did not clear after "
                 "clicking accept; treating this as a flow failure, not empty results"
             )
-        # The consent click navigates; give the page a moment to settle.
-        try:
-            page.wait_for_load_state("domcontentloaded", timeout=15000)
-        except Exception:
-            pass
+
+    # The consent click navigates; give the page a moment to settle.
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=15000)
+    except Exception:
+        pass
 
 
 def _consent_button_present(page) -> bool:
-    for btn_text in _CONSENT_BUTTONS:
-        try:
-            btn = page.locator(f'button:has-text("{btn_text}")').first
-            if btn.count() > 0 and btn.is_visible():
-                return True
-        except Exception:
-            continue
-    return False
+    return any(_find_consent_button(page, t) is not None for t in _CONSENT_BUTTONS)
 
 
 def ensure_no_bot_check(page) -> None:

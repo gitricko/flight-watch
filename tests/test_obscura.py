@@ -55,6 +55,12 @@ class _FakeLocator:
     def first(self):
         return self._buttons[0] if self._buttons else None
 
+    def count(self):
+        return len(self._buttons)
+
+    def nth(self, i):
+        return self._buttons[i]
+
 
 class _FakePage:
     """A page object shaped like Playwright's: url, locator, goto."""
@@ -92,15 +98,16 @@ class _FakePage:
 class _ConsentButton:
     """A consent-dialog button; clicking it runs the page's `on_accept`."""
 
-    def __init__(self, page, text="Accept all"):
+    def __init__(self, page, text="Accept all", visible=True):
         self.page = page
         self.text = text
+        self._visible = visible
 
     def count(self):
         return 1
 
     def is_visible(self):
-        return True
+        return self._visible
 
     def click(self):
         if self.page.on_accept is not None:
@@ -156,6 +163,18 @@ class ResolveTransportTests(unittest.TestCase):
 
 
 class ConsentInterstitialTests(unittest.TestCase):
+    def test_duplicate_buttons_first_hidden_clicks_the_visible_one(self):
+        # Google's consent page renders each button twice (one hidden); the
+        # visible one must win even when it is not the first match.
+        page = _FakePage(url="https://consent.google.com/c/o?continue=x")
+        hidden = _ConsentButton(page, "Accept all", visible=False)
+        visible = _ConsentButton(page, "Accept all", visible=True)
+        page._buttons = [hidden, visible]
+        page.set_accept(lambda p: (setattr(p, "url", "https://www.google.com/travel/flights?q=x"),
+                                   p._buttons.clear()))
+        obscura.handle_consent_interstitial(page, timeout=2)  # must not raise
+        self.assertEqual(page.url, "https://www.google.com/travel/flights?q=x")
+
     def test_consent_redirect_is_clicked_and_cleared(self):
         # Google redirects to consent.google.com; clicking "Accept all"
         # bounces back to the search page and dismisses the dialog.
