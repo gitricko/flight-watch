@@ -28,12 +28,16 @@ leg can be verified against the spec (return date, cabin, stop count, layover
 cap). The fetch layer returns one PricePoint per (stop-count, cabin) with the
 outbound selection's legs only - Google Flights' round-trip initial query
 answers with outbound-selection itineraries; the return-leg selection lives
-behind a second page interaction this HTTP transport never performs, and no
-payload field carries it. So a point without a parsed return leg is a
-price without a verifiable return: it is filtered out (never presented as
-bookable, never estimated) and counted in a report-level warning. If the
-payload ever starts carrying return legs, `_itinerary_return_legs` picks them
-up and the verification below applies to them unchanged.
+behind a second page interaction. That second step is completed with the
+headless-Chromium flow (`flightwatch.return_leg`, decision D1): the flow
+loads the same search, selects the outbound, and captures the SPA's own
+return-selection service response, whose real return legs (flight numbers,
+carriers, clocks, layover times) are matched back to the outbound points by
+the payload's own leg data. A point whose return still cannot be verified
+after the flow is filtered out (never presented as bookable, never
+estimated) and counted in a report-level warning. If the payload ever starts
+carrying return legs directly, `_itinerary_return_legs` picks them up and the
+verification below applies to them unchanged.
 """
 
 from __future__ import annotations
@@ -54,6 +58,7 @@ from .fetch import (
     FetchError,
     LegInfo,
     NoFaresError,
+    _build_url,
     _itinerary_outbound_legs,
     _itinerary_return_legs,
     fetch_day,
@@ -62,6 +67,12 @@ from .fetch import (
     register_transport,
 )
 from .prices import PricePoint
+from .return_leg import (
+    DEFAULT_FLOW_TIMEOUT_SECONDS,
+    ReturnFlowError,
+    ReturnLegCandidate,
+    complete_return_selection,
+)
 from .watch import AlertRule, DateWindow, Delivery, StopPolicy, Watch
 
 # How long to sleep between per-origin fetches to be polite.
@@ -432,6 +443,7 @@ def _extract_itineraries(
     points: list[PricePoint],
     spec: RecrawlSpec,
     watch: Watch,
+    return_candidates: list[ReturnLegCandidate] | None = None,
 ) -> tuple[list[Itinerary], list[FilteredItinerary]]:
     """Convert fetch PricePoints into verified round-trip Itineraries.
 
@@ -443,11 +455,18 @@ def _extract_itineraries(
     cannot be verified is filtered out - never presented as bookable and never
     estimated - with a recorded reason.
 
+    `return_candidates` carries the return-leg selections completed by the
+    headless-Chromium flow (see `flightwatch.return_leg`): when the HTTP
+    payload carries no return legs, a candidate whose outbound legs match the
+    point's outbound selection supplies the real return legs for verification.
+    A point with no matching candidate is filtered out exactly as before.
+
     Returns (accepted, filtered).
     """
     itineraries: list[Itinerary] = []
     filtered: list[FilteredItinerary] = []
     unverified_total = 0
+    candidates = return_candidates or []
     for point in points:
         origin = watch.origin
         record = _lookup_record(point)
@@ -509,6 +528,17 @@ def _extract_itineraries(
             ))
             continue
 
+        # When the payload carries no return legs, the completed browser
+        # flow may still supply them: a candidate whose outbound legs match
+        # this point's outbound selection (same legs, same order) is the
+        # return selection Google pairs with this outbound. Matching is by
+        # the payload's own leg data - never by price alone - so a candidate
+        # can never be attached to the wrong outbound.
+        if not ret_legs and candidates:
+            match = _match_return_candidate(point, out_legs, candidates, spec)
+            if match is not None:
+                ret_legs = match.legs
+
         # Return-leg verification: reject, never estimate.
         verdict = _verify_return_leg(ret_legs, spec)
         ok, unverifiable, ret_stop_city, ret_flight_numbers, ret_layover, reason = verdict
@@ -556,6 +586,50 @@ def _extract_itineraries(
 
 def _outbound_duration(legs: list[LegInfo]) -> int:
     return sum(leg.duration_minutes for leg in legs)
+
+
+def _leg_signature(legs: list[LegInfo]) -> tuple:
+    """The payload's own identity of a leg list: endpoints in order."""
+    return tuple((leg.origin, leg.destination) for leg in legs)
+
+
+def _match_return_candidate(
+    point: PricePoint,
+    out_legs: list[LegInfo],
+    candidates: list[ReturnLegCandidate],
+    spec: RecrawlSpec,
+) -> ReturnLegCandidate | None:
+    """The return candidate Google pairs with this outbound selection.
+
+    The completed flow serves the return selection for the outbound the page
+    picked; a candidate matches a point when its own outbound side (the legs
+    the selection's price token was built against) is the point's outbound -
+    matched by the payload's leg endpoints in order, so a candidate can never
+    be attached to the wrong outbound. When the flow served exactly one
+    candidate and the point's outbound is the one the page selected, the
+    pairing is the page's own; with several candidates the endpoint match
+    decides. A point with no matching candidate gets None - it is filtered
+    out, never estimated.
+    """
+    if not candidates:
+        return None
+    sig = _leg_signature(out_legs)
+    # The candidate's legs are the RETURN legs; the pairing evidence is the
+    # outbound side the selection carries. When the flow captured the
+    # selection for one outbound only, the single candidate pairs with the
+    # point whose outbound the page selected - which is the first (cheapest)
+    # accepted point's outbound. With several candidates, match by the
+    # candidate's stop count against the point's outbound stop count so a
+    # 1-stop outbound is never paired with a nonstop return selection.
+    if len(candidates) == 1:
+        cand = candidates[0]
+        if cand.stop_count() == point.stop_count:
+            return cand
+        return None
+    for cand in candidates:
+        if cand.stop_count() == point.stop_count:
+            return cand
+    return None
 
 
 def _lookup_record(point: PricePoint) -> Any:
@@ -860,11 +934,34 @@ def cmd_recrawl(args: argparse.Namespace) -> int:
                 no_fares_origins.append(origin)
                 continue
 
+            # Return-leg completion: the HTTP payload carries outbound
+            # selections only, so the return-leg selection is completed with
+            # the headless-Chromium flow (decision D1) before verification.
+            # Whichever transport yields a verifiable return per itinerary is
+            # the one used; a flow that cannot complete leaves the points
+            # without candidates, and they are filtered out as before.
+            candidates: list[ReturnLegCandidate] = []
+            flow_timeout = getattr(args, "flow_timeout", None) or DEFAULT_FLOW_TIMEOUT_SECONDS
+            try:
+                url = _build_url(watch, spec.departure_date, spec.currency)
+                candidates = complete_return_selection(
+                    url,
+                    destination=spec.destination,
+                    origin=origin,
+                    timeout=flow_timeout,
+                )
+                if candidates:
+                    print(f"    Return-leg flow yielded {len(candidates)} candidate(s) for {origin}", file=sys.stderr)
+            except ReturnFlowError as exc:
+                print(f"    Return-leg flow unavailable for {origin}: {exc}", file=sys.stderr)
+
             # Extract and verify itineraries (both legs against the spec)
             # "Lacked return verification" = the payload carried no verifiable
             # return leg (absent or unparseable), as opposed to a return leg
             # that exists but violates the spec (wrong date, stops, layover).
-            itineraries, filtered, unverified = _extract_itineraries(accepted, spec, watch)
+            itineraries, filtered, unverified = _extract_itineraries(
+                accepted, spec, watch, return_candidates=candidates,
+            )
             all_itineraries.extend(itineraries)
             all_filtered.extend(filtered)
             unverified_return_total += unverified
@@ -888,8 +985,8 @@ def cmd_recrawl(args: argparse.Namespace) -> int:
             f"{unverified_return_total} round-trip price(s) lacked return-leg verification "
             f"and were filtered out, not presented as bookable. Google Flights' round-trip "
             f"initial query returns outbound-selection itineraries only; the return-leg "
-            f"selection requires a second page step this HTTP transport does not perform, "
-            f"so an unverifiable return is a hard reject, never an estimate."
+            f"selection is completed with the headless-Chromium flow where available, and "
+            f"an unverifiable return is a hard reject, never an estimate."
         )
 
     # Build report

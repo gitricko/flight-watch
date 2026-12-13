@@ -585,6 +585,8 @@ def build_parser() -> argparse.ArgumentParser:
     recrawl = sub.add_parser("recrawl", help="re-run a saved trip spec and write dated report + price history")
     recrawl.add_argument("--spec", required=True, help="JSON spec file for the saved trip")
     recrawl.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
+    recrawl.add_argument("--flow-timeout", type=float, default=None,
+                         help="max seconds for the headless-Chromium return-leg flow per origin")
     recrawl.set_defaults(func=cmd_recrawl)
 
     return parser
