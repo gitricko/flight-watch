@@ -96,10 +96,11 @@ do_install() {
 do_serve() {
   local bin="$OBSCURA_HOME/obscura"
   [ -x "$bin" ] || { do_install; bin="$OBSCURA_HOME/obscura"; }
-  local proxy_args=()
+  local proxy_args=() proxy_display="$OBSCURA_PROXY"
   if [ -n "${OBSCURA_PROXY:-}" ]; then
     proxy_args=(--proxy "$OBSCURA_PROXY")
-    echo "starting obscura serve --stealth --port $OBSCURA_PORT via proxy ${OBSCURA_PROXY%%@*}@<redacted> (CDP: http://127.0.0.1:$OBSCURA_PORT)" >&2
+    [[ "$proxy_display" == *@* ]] && proxy_display="${proxy_display%%@*}@<redacted>"
+    echo "starting obscura serve --stealth --port $OBSCURA_PORT via proxy $proxy_display (CDP: http://127.0.0.1:$OBSCURA_PORT)" >&2
   else
     echo "starting obscura serve --stealth --port $OBSCURA_PORT (CDP: http://127.0.0.1:$OBSCURA_PORT)" >&2
   fi

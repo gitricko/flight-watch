@@ -152,11 +152,6 @@ def is_bot_check_page(page) -> bool:
     return _page_is_bot_check(page)
 
 
-def is_sorry_url(url: str) -> bool:
-    """True when a URL is Google's bot-check (/sorry/index) endpoint."""
-    return "/sorry/" in url
-
-
 def _find_consent_button(page, btn_text: str):
     """The first VISIBLE consent button matching `btn_text`, or None.
 

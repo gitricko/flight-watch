@@ -601,7 +601,7 @@ def _run_selection_attempt(
     # candidate-bearing response, watching for a throttle mid-wait. Over the
     # proxy the response can be slow: the wait is its own proxy-sized window,
     # independent of the render budget the attempt started with.
-    capture_deadline = min(deadline, time.monotonic() + RETURN_CAPTURE_GRACE_SECONDS)
+    capture_deadline = min(deadline, attempt_deadline, time.monotonic() + RETURN_CAPTURE_GRACE_SECONDS)
     while time.monotonic() < capture_deadline:
         if _has_return_candidate(captured, destination, origin):
             candidates: list[ReturnLegCandidate] = []
@@ -613,8 +613,8 @@ def _run_selection_attempt(
         time.sleep(_POLL_SECONDS)
     if progress:
         progress(
-            f"no parsable return-selection response within {RETURN_CAPTURE_GRACE_SECONDS:.0f}s "
-            f"of activation ({len(captured)} FlightsFrontendService response(s) captured)"
+            f"no parsable return-selection response within the capture window "
+            f"({len(captured)} FlightsFrontendService response(s) captured)"
         )
     # No parsable response within the grace window: retryable, not fatal.
     return None
