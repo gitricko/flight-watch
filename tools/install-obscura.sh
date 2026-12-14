@@ -108,7 +108,7 @@ do_serve() {
   else
     echo "starting obscura serve --stealth --port $OBSCURA_PORT (CDP: http://127.0.0.1:$OBSCURA_PORT)" >&2
   fi
-  exec "$bin" serve --stealth --port "$OBSCURA_PORT" "${proxy_args[@]}"
+  exec "$bin" serve --stealth --port "$OBSCURA_PORT" ${proxy_args[@]+"${proxy_args[@]}"}
 }
 
 case "${1:-install}" in

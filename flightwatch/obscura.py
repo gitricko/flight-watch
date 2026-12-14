@@ -335,7 +335,10 @@ def obscura_transport(url: str, timeout: float) -> str:
             deadline = time.monotonic() + timeout
             for attempt in range(FETCH_THROTTLE_ATTEMPTS):
                 remaining = deadline - time.monotonic()
-                goto_ms = min(max(timeout, 60.0), max(remaining, 0.0)) * 1000
+                if remaining <= 0 and last_exc is not None:
+                    raise last_exc
+                # Playwright treats timeout=0 as "no timeout", not "instant".
+                goto_ms = max(min(max(timeout, 60.0), max(remaining, 0.0)), 1.0) * 1000
                 page.goto(url, wait_until="domcontentloaded", timeout=goto_ms)
                 # The consent dialog renders seconds after DOMContentLoaded
                 # and after a redirect chain that can eat a short budget;

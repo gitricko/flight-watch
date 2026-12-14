@@ -519,6 +519,12 @@ def _backoff(deadline: float, seconds: float) -> bool:
     return True
 
 
+def _goto_timeout_ms(deadline: float) -> int:
+    """Goto timeout in ms, clamped to the time remaining in `deadline`."""
+    remaining = deadline - time.monotonic()
+    return max(min(60000, int(max(remaining, 0.0) * 1000)), 1000)
+
+
 def _run_selection_attempt(
     page,
     url: str,
@@ -536,7 +542,7 @@ def _run_selection_attempt(
     caller retries after a back-off) and `FetchError` on a persistent consent
     wall or an un-runnable page (hard flow failures).
     """
-    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    page.goto(url, wait_until="domcontentloaded", timeout=_goto_timeout_ms(deadline))
 
     # A bot-check answer (google.com/sorry/...) is a throttle, never results:
     # let the caller back off and retry the whole attempt.
@@ -576,7 +582,7 @@ def _run_selection_attempt(
                     break
                 # Reload the search (never go back into the history the
                 # throttle bounced through) and keep waiting.
-                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                page.goto(url, wait_until="domcontentloaded", timeout=_goto_timeout_ms(deadline))
                 continue
             time.sleep(2)
             page.locator(_SELECT_SELECTOR).first.focus(timeout=10000)
