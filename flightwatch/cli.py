@@ -593,6 +593,11 @@ def build_parser() -> argparse.ArgumentParser:
     recrawl.add_argument("--flow-transport", default=None, choices=("chromium", "obscura"),
                          help="transport for the return-leg browser flow (default: obscura with "
                               "chromium fallback; also FLIGHTWATCH_FLOW_TRANSPORT)")
+    recrawl.add_argument("--proxy", default=None,
+                         help="residential SOCKS5 endpoint for the obscura serve invocation, "
+                              "e.g. socks5://USER:PASS@HOST:PORT (also from FLIGHTWATCH_OBSCURA_PROXY "
+                              "or OBSCURA_PROXY). Read from configuration only - never a default; "
+                              "credentials are never written to a report, spec, or tracked file.")
     recrawl.set_defaults(func=cmd_recrawl)
 
     return parser

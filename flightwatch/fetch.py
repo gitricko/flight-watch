@@ -361,6 +361,26 @@ def _as_int(value: Any) -> int | None:
 _LEG_AIRLINE_IDX = 22
 
 
+def _is_carrier_code(code: Any) -> bool:
+    """True when `code` is shaped like an IATA carrier code: 1-3 uppercase
+    alphanumerics carrying at least one letter (`TP`, `9C`, `B6`, `SQ`).
+
+    The alpha-only test this replaced made the whole extraction reject every
+    leg flown by an alphanumeric-coded carrier - Spring Airlines (9C) and
+    JetBlue (B6) included - so a payload that does carry the identity
+    surfaced as `Unknown` / `?` in the report. At least one letter keeps the
+    shape test from mistaking a bare number or a pure airport code for a
+    carrier.
+    """
+    return (
+        isinstance(code, str)
+        and 1 <= len(code) <= 3
+        and code.isalnum()
+        and code.isupper()
+        and any(ch.isalpha() for ch in code)
+    )
+
+
 def _carrier_from_leg(leg: Any) -> str:
     """The marketing airline code of one leg, e.g. `TP`.
 
@@ -376,7 +396,7 @@ def _carrier_from_leg(leg: Any) -> str:
         if isinstance(element, list)
         and len(element) >= 2
         and isinstance(element[0], str)
-        and element[0].isalpha()
+        and _is_carrier_code(element[0])
         and len(element[0]) <= 3
         and isinstance(element[1], str)
     ]
@@ -721,6 +741,7 @@ class LegInfo:
     duration_minutes: int
     carrier: str         # marketing carrier code, e.g. "LH"
     flight_number: str   # e.g. "492"
+    carrier_name: str = ""  # payload's carrier name, e.g. "Lufthansa"; "" when absent
 
     @property
     def label(self) -> str:
@@ -737,12 +758,35 @@ def _leg_flight_number(leg: Any) -> str:
         if (
             isinstance(element, list)
             and len(element) >= 2
-            and isinstance(element[0], str)
-            and element[0].isalpha()
+            and _is_carrier_code(element[0])
             and isinstance(element[1], str)
             and element[1].isdigit()
         ):
             return element[1]
+    return ""
+
+
+def _leg_carrier_name(leg: Any) -> str:
+    """The payload's marketing carrier name for one leg, e.g. `Lufthansa`.
+
+    Read from the same `[code, flight_number, codeshare, name]` element
+    `_carrier_from_leg` resolves: the entry whose third (codeshare) slot is
+    empty is the marketing carrier, and its fourth element is the name.
+    Empty when extraction cannot confirm a name - callers fall back to the
+    code, never an invented name."""
+    if not isinstance(leg, list):
+        return ""
+    candidates: list[list] = [
+        element
+        for element in leg
+        if isinstance(element, list)
+        and len(element) >= 2
+        and _is_carrier_code(element[0])
+        and isinstance(element[1], str)
+    ]
+    for element in candidates:
+        if len(element) >= 4 and element[2] is None and isinstance(element[3], str) and element[3]:
+            return element[3]
     return ""
 
 
@@ -765,6 +809,7 @@ def _leg_info(leg: Any) -> LegInfo | None:
         duration_minutes=duration if duration is not None else 0,
         carrier=_carrier_from_leg(leg),
         flight_number=_leg_flight_number(leg),
+        carrier_name=_leg_carrier_name(leg),
     )
 
 

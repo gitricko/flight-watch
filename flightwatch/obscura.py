@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import re as _re
 import shutil
 import sys
 import time
@@ -43,8 +44,17 @@ from .fetch import DEFAULT_TIMEOUT_SECONDS, FetchError, http_transport, register
 PINNED_OBSCURA_VERSION = "0.2.9"
 
 DEFAULT_CDP_URL = "http://127.0.0.1:9333"
+DEFAULT_OBSCURA_PORT = 9333
 ENV_TRANSPORT = "FLIGHTWATCH_TRANSPORT"
 ENV_CDP_URL = "FLIGHTWATCH_OBSCURA_CDP_URL"
+# A residential proxy endpoint (e.g. `socks5://USER:PASS@HOST:PORT`) for the
+# Obscura serve invocation. FLIGHTWATCH_OBSCURA_PROXY is the flightwatch-level
+# name (matching FLIGHTWATCH_OBSCURA_CDP_URL); OBSCURA_PROXY is the standalone
+# name tools/install-obscura.sh has always read. The value is only ever read
+# from configuration (CLI/env), never defaulted: a committed credential -
+# or a committed placeholder that looks like one - would be a secret leak.
+ENV_PROXY = "FLIGHTWATCH_OBSCURA_PROXY"
+ENV_PROXY_INSTALLER = "OBSCURA_PROXY"
 
 # Transport names accepted in config / env.
 HTTP_JSON = "http_json"
@@ -75,6 +85,83 @@ def _log(msg: str) -> None:
 def cdp_url() -> str:
     """The Obscura CDP endpoint to connect to."""
     return os.environ.get(ENV_CDP_URL, "").strip() or DEFAULT_CDP_URL
+
+
+def redact_proxy(endpoint: str) -> str:
+    """A display-safe form of a proxy endpoint: userinfo becomes `***`.
+
+    `socks5://USER:PASS@HOST:PORT` -> `socks5://***@HOST:PORT`; an endpoint
+    without userinfo is returned unchanged. Everything flightwatch logs or
+    reports about the proxy goes through here so a credential can never land
+    in a report, a log line, or a pane transcript.
+    """
+    return _re.sub(r"://[^/@]+@", "://***@", endpoint, count=1)
+
+
+def resolve_proxy(preferred: str | None = None) -> str | None:
+    """The residential-proxy endpoint for the Obscura `serve` invocation.
+
+    An explicit `preferred` (a --proxy CLI flag) wins outright; otherwise
+    FLIGHTWATCH_OBSCURA_PROXY, then the installer name OBSCURA_PROXY, are
+    consulted. No value is ever defaulted: with nothing configured this
+    returns None and code paths run proxy-free. A credential-carrying value
+    from configuration is used as-is on the obscura command line only; it is
+    never written to a file by this module.
+    """
+    choice = (preferred or "").strip()
+    if choice:
+        return choice
+    for env_name in (ENV_PROXY, ENV_PROXY_INSTALLER):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            return value
+    return None
+
+
+def obscura_serve_args(
+    port: int = DEFAULT_OBSCURA_PORT,
+    proxy: str | None = None,
+    stealth: bool = True,
+) -> list[str]:
+    """argv for the `obscura serve` invocation.
+
+    `["obscura", "serve", "--stealth"]` plus `--port <port>`, and when a proxy
+    endpoint is resolved (see `resolve_proxy`) `--proxy <endpoint>` too - the
+    first-class way code-first searches run through the residential proxy
+    rather than the datacenter egress Google bot-checks. The endpoint comes
+    only from configuration; this builds no default of its own.
+    """
+    args = ["obscura", "serve"]
+    if stealth:
+        args.append("--stealth")
+    args += ["--port", str(port)]
+    if proxy:
+        args += ["--proxy", proxy]
+    return args
+
+
+def obscura_serve_command(
+    port: int = DEFAULT_OBSCURA_PORT,
+    proxy: str | None = None,
+    stealth: bool = True,
+) -> str:
+    """The `obscura serve` invocation as a displayable command line."""
+    endpoint = resolve_proxy(proxy)
+    return " ".join(obscura_serve_args(port, proxy=endpoint, stealth=stealth))
+
+
+def obscura_serve_command_redacted(
+    port: int = DEFAULT_OBSCURA_PORT,
+    proxy: str | None = None,
+    stealth: bool = True,
+) -> str:
+    """The `obscura serve` invocation with any proxy credential redacted.
+
+    Safe to log/report: `socks5://USER:PASS@HOST:PORT` becomes
+    `socks5://***@HOST:PORT`. Use the plain `obscura_serve_command` only for
+    actually launching the server, never for output.
+    """
+    return redact_proxy(obscura_serve_command(port, proxy=proxy, stealth=stealth))
 
 
 def cdp_endpoint_reachable(base_url: str | None = None, timeout: float = 2.0) -> bool:
