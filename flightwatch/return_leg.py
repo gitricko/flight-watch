@@ -541,7 +541,17 @@ def _run_selection_attempt(
     caller retries after a back-off) and `FetchError` on a persistent consent
     wall or an un-runnable page (hard flow failures).
     """
-    page.goto(url, wait_until="domcontentloaded", timeout=_goto_timeout_ms(deadline))
+    # The initial load is retryable network slowness, not a hard failure:
+    # a timeout or connection error here converts to _NoResults so the
+    # caller backs off and retries the attempt (the reload inside the render
+    # loop is already handled the same way); an unclassified Playwright
+    # error must never escape and crash the whole recrawl run.
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=_goto_timeout_ms(deadline))
+    except FetchError:
+        raise
+    except Exception as exc:
+        raise _NoResults(f"the search load failed: {exc}") from exc
 
     # A bot-check answer (google.com/sorry/...) is a throttle, never results:
     # let the caller back off and retry the whole attempt.
