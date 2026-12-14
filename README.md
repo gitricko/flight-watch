@@ -71,6 +71,7 @@ flightwatch/            the package
   poll-loop.sh          the shipped 6h poll loop
   __main__.py           python3 -m flightwatch ...
 tools/install-obscura.sh  downloads + verifies the pinned Obscura release
+tools/deps-check.sh      read-only Obscura update probe (JSON, exit 1 if newer)
 watches/fra-sfo.yaml    watch #1
 tests/                  offline unit tests (stubbed fetch, recorded payloads)
 data/prices.db          SQLite store (gitignored, created on first poll)
@@ -171,7 +172,9 @@ flow failure (a `FetchError`/`ReturnFlowError`), never empty results.
 
 The binary is never committed. `tools/install-obscura.sh` downloads the
 pinned release for the host arch (`aarch64-linux-stealth` or
-`x86_64-linux-stealth`) into `.tools/obscura/` (gitignored), verifies it runs
+`x86_64-linux-stealth`) into `.tools/obscura/` (gitignored), verifies the
+download's SHA-256 against the hash pinned in the script (the pins match
+the release's official SHA256SUMS file), verifies it runs
 (`obscura --version`), and can start the CDP server:
 
 ```sh
@@ -180,6 +183,17 @@ tools/install-obscura.sh serve            # obscura serve --stealth --port 9333
 ```
 
 `OBSCURA_VERSION`, `OBSCURA_HOME`, and `OBSCURA_PORT` override the defaults.
+Bumping `OBSCURA_VERSION` **requires** updating the pinned SHA-256 hashes in
+`tools/install-obscura.sh` (`EXPECTED_SHA256`); the installer refuses to
+install a download whose hash does not match, so an unpinned variant or a
+tampered download fails loudly. To learn when a newer release exists without
+installing anything, run `tools/deps-check.sh` - a read-only JSON report that
+exits 1 when an update is available:
+
+```sh
+tools/deps-check.sh            # {"pinned": "0.2.9", "latest": "v0.2.9", ...}; exit 1 if newer
+tools/deps-check.sh --offline  # skip the network; "latest": null
+```
 Playwright (`pip install playwright`) is the client; no browser download is
 needed for the Obscura path.
 
