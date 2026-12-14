@@ -54,7 +54,6 @@ from .obscura import (
     OBSCURA,
     connect_obscura_over_cdp,
     cdp_endpoint_reachable,
-    ensure_no_bot_check,
     handle_consent_interstitial,
     is_bot_check_page,
     resolve_transport,
@@ -551,7 +550,6 @@ def _run_selection_attempt(
 
     # The consent interstitial is handled explicitly: a persistent wall is a
     # flow failure, never empty results.
-    ensure_no_bot_check(page)
     _handle_consent(page, deadline)
 
     # Wait for the outbound results to render. The row sits under an overlay
@@ -690,7 +688,7 @@ def _settle_sgsync(page, url: str, deadline: float) -> None:
             return
         _wait_for(page, lambda: "sgsync" not in page.url, deadline)
         if "sgsync" in page.url:
-            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            page.goto(url, wait_until="domcontentloaded", timeout=_goto_timeout_ms(deadline))
     except Exception:
         pass
 
