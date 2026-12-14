@@ -147,6 +147,11 @@ def _page_is_bot_check(page) -> bool:
     return any(marker in text for marker in _BOT_CHECK_MARKERS)
 
 
+def is_bot_check_page(page) -> bool:
+    """Public predicate: is the page a bot-check / "unusual traffic" page?"""
+    return _page_is_bot_check(page)
+
+
 def _find_consent_button(page, btn_text: str):
     """The first VISIBLE consent button matching `btn_text`, or None.
 
@@ -291,13 +296,28 @@ def connect_obscura_over_cdp(pw, base_url: str | None = None):
 # --- the fetch-layer transport ------------------------------------------------
 
 
+# How many loads the Obscura fetch transport takes before giving up on a
+# transient throttle, and the back-off between them. The 2026-12-13 live
+# proxy trial proved a reload clears the sgsync -> sorry/index throttle most
+# of the time; a throttle that survives every attempt is still a flow
+# failure, never empty results. Every wait inside the retry loop - goto,
+# consent window, back-off - is clamped to the caller's `timeout` budget so
+# the retries cannot multiply the fetch beyond what the caller allowed.
+FETCH_THROTTLE_ATTEMPTS = 3
+FETCH_THROTTLE_BACKOFF_SECONDS = 5.0
+
+
 def obscura_transport(url: str, timeout: float) -> str:
     """Fetch a URL as a rendered page body through Obscura over CDP.
 
     Registers as the `obscura` fetch transport. Connects to the local
     Obscura CDP endpoint, opens the page, handles the consent interstitial,
-    rejects bot-check pages, and returns the page HTML so the fetch layer's
-    payload parsing sees the same shape as the HTTP transport.
+    and returns the page HTML so the fetch layer's payload parsing sees the
+    same shape as the HTTP transport. A bot-check page (google.com/sorry/...)
+    is a transient throttle: the load is retried with a brief back-off up to
+    FETCH_THROTTLE_ATTEMPTS times before the failure is reported - never as
+    empty results. The retries stay inside `timeout`: every load, consent
+    window, and back-off is clamped to the time remaining in the budget.
     """
     try:
         from playwright.sync_api import sync_playwright
@@ -311,14 +331,38 @@ def obscura_transport(url: str, timeout: float) -> str:
         context = browser.contexts[0] if browser.contexts else browser.new_context()
         page = context.new_page()
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=max(timeout, 60.0) * 1000)
-            # The consent dialog renders seconds after DOMContentLoaded and
-            # after a redirect chain that can eat a short budget; give it a
-            # fixed, generous window - a wall that never clears still fails.
-            handle_consent_interstitial(page, timeout=30.0)
-            ensure_no_bot_check(page)
-            html = page.content()
-            return html
+            last_exc: FetchError | None = None
+            deadline = time.monotonic() + timeout
+            for attempt in range(FETCH_THROTTLE_ATTEMPTS):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 and last_exc is not None:
+                    raise last_exc
+                # Playwright treats timeout=0 as "no timeout", not "instant".
+                goto_ms = max(min(max(timeout, 60.0), max(remaining, 0.0)), 1.0) * 1000
+                page.goto(url, wait_until="domcontentloaded", timeout=goto_ms)
+                # The consent dialog renders seconds after DOMContentLoaded
+                # and after a redirect chain that can eat a short budget;
+                # give it a generous window, clamped to the flow budget -
+                # a wall that never clears still fails.
+                handle_consent_interstitial(page, timeout=min(30.0, max(deadline - time.monotonic(), 0.0)))
+                try:
+                    ensure_no_bot_check(page)
+                except FetchError as exc:
+                    last_exc = exc
+                    if attempt + 1 < FETCH_THROTTLE_ATTEMPTS:
+                        backoff = min(FETCH_THROTTLE_BACKOFF_SECONDS, max(deadline - time.monotonic(), 0.0))
+                        _log(
+                            f"throttled on load (attempt {attempt + 1}/"
+                            f"{FETCH_THROTTLE_ATTEMPTS}); backing off "
+                            f"{backoff:.0f}s and retrying"
+                        )
+                        time.sleep(backoff)
+                        continue
+                    raise
+                html = page.content()
+                return html
+            # Unreachable: the loop either returns or raises.
+            raise last_exc or FetchError("the Obscura fetch never completed")
         finally:
             try:
                 page.close()

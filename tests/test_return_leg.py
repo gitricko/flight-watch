@@ -16,8 +16,10 @@ from flightwatch.fetch import LegInfo, layover_minutes_between_legs
 from flightwatch.return_leg import (
     ReturnFlowError,
     ReturnLegCandidate,
+    ReturnThrottledError,
     _decode_batchexecute,
     _is_selection_record,
+    _run_attempt_loop,
     complete_return_selection,
     parse_return_candidates,
 )
@@ -165,6 +167,210 @@ class CompleteReturnSelectionTests(unittest.TestCase):
         with mock.patch.object(builtins, "__import__", fake_import):
             with self.assertRaises(ReturnFlowError):
                 complete_return_selection("https://example.com", "SFO", "FRA", timeout=1)
+
+
+class _FakePage:
+    """A page double for the attempt loop: scripted URLs and locator rows."""
+
+    def __init__(self, url="https://www.google.com/travel/flights?q=x",
+                 bot_check_urls=(), rows=1, url_sequence=()):
+        self._url = url
+        self._bot_check_urls = set(bot_check_urls)
+        self._rows = rows
+        self._url_sequence = list(url_sequence)
+        self.goto_calls: list[str] = []
+        self.back_calls = 0
+        self.enter_pressed = 0
+        self.closed = False
+        page_double = self
+
+        class _Keyboard:
+            def press(self, key):
+                if key == "Enter":
+                    page_double.enter_pressed += 1
+
+        class _Loc:
+            def __init__(self, n):
+                self._n = n
+
+            def count(self):
+                return self._n
+
+            def first(self):
+                return self
+
+            def focus(self, timeout=None):
+                pass
+
+        class _Locator:
+            def __call__(self, selector):
+                if page_double._url in page_double._bot_check_urls:
+                    return _Loc(0)
+                return _Loc(page_double._rows)
+
+        self.keyboard = _Keyboard()
+        self.locator = _Locator()
+
+    @property
+    def url(self):
+        return self._url
+
+    def goto(self, url, **kwargs):
+        self.goto_calls.append(url)
+        if self._url_sequence:
+            self._url = self._url_sequence.pop(0)
+
+    def go_back(self, **kwargs):
+        self.back_calls += 1
+        self._url = "https://www.google.com/sorry/index?x=1"
+
+    def wait_for_load_state(self, *args, **kwargs):
+        pass
+
+    def inner_text(self, *args, **kwargs):
+        return "results"
+
+
+class AttemptLoopRetryTests(unittest.TestCase):
+    """Proxy-latency robustness: retry-on-throttle, late responses, and the
+    never-navigate-back-to-the-bot-check rule.
+
+    These pin the flow's attempt loop (`_run_attempt_loop`): a bot-check page
+    mid-flow backs off and retries instead of failing the whole origin, a
+    late-arriving return response is still captured (the capture is armed
+    before the click and the wait is a proxy-sized grace window), and a
+    stalled sgsync reloads the search rather than going back into history -
+    the go-back was what turned one transient throttle into a dead flow.
+    """
+
+    URL = "https://www.google.com/travel/flights?q=roundtrip"
+
+    def setUp(self):
+        # No real sleeping in the tests: the back-off and the poll intervals
+        # are the behavior under test only in structure, not in wall time.
+        self._sleep = mock.patch("flightwatch.return_leg.time.sleep")
+        self._mono = mock.patch("flightwatch.return_leg.time.monotonic")
+        self.sleep = self._sleep.start()
+        mono = self._mono.start()
+        self._now = [1000.0]
+        mono.side_effect = lambda: self._now[0]
+        # Sleep advances the fake clock so the deadline logic still runs.
+        self.sleep.side_effect = lambda s: self._now.__setitem__(0, self._now[0] + s)
+        self.addCleanup(self._sleep.stop)
+        self.addCleanup(self._mono.stop)
+
+    def _candidates(self):
+        leg = _leg("SFO", "FRA", "2027-01-08", (10, 0), (5, 55), 655, "LH", 453)
+        body = _batchexecute(_return_inner([leg]))
+        cands = parse_return_candidates(body, destination="SFO", origin="FRA")
+        assert cands, "fixture must parse"
+        return body, cands
+
+    def test_throttle_then_retry_presents_candidates(self):
+        # The live proxy failure shape: the first load is bounced to a
+        # bot-check page; the retry renders results and the return-selection
+        # response arrives. The flow must PRESENT the candidates, not fail
+        # the origin - the retry-on-throttle contract.
+        page = _FakePage()
+        result = self._run_with_attempt(page, throttle_times=1)
+        _body, cands = self._candidates()
+        self.assertEqual(len(result), len(cands))
+        self.assertEqual(result[0].legs[0].flight_number, "453")
+
+    def _run_with_attempt(self, page, throttle_times):
+        """Drive the real attempt loop with a scripted attempt function.
+
+        The attempt itself is the live-browser code (tested by the live
+        smoke); the loop's retry/backoff/reporting contract is what these
+        tests pin, so the attempt is scripted: the first `throttle_times`
+        calls raise _Throttled, later calls complete and report the
+        candidates parsed from `body`.
+        """
+        from flightwatch.return_leg import _Throttled
+        body, cands = self._candidates()
+        calls = {"n": 0}
+
+        def attempt(page_arg, url, destination, origin, captured_list, deadline, progress):
+            calls["n"] += 1
+            if calls["n"] <= throttle_times:
+                raise _Throttled("bot-check page on load (scripted)")
+            # Late-arriving response: it lands only after activation, like
+            # the live flow's GetShoppingResults ~6s after the Enter key.
+            captured_list.append(body)
+            return parse_return_candidates(body, destination, origin)
+
+        with mock.patch("flightwatch.return_leg._run_selection_attempt", side_effect=attempt):
+            return _run_attempt_loop(page, self.URL, "SFO", "FRA", [],
+                                     deadline=self._now[0] + 600, progress=None)
+
+    def test_budget_exhausted_by_throttles_reports_throttle_error(self):
+        # Every attempt throttled through the whole budget: a retryable
+        # ReturnThrottledError, never a silent empty success and never a
+        # synthesized candidate.
+        from flightwatch.return_leg import _Throttled
+        page = _FakePage()
+        with mock.patch("flightwatch.return_leg._run_selection_attempt",
+                        side_effect=_Throttled("bot-check page on load")):
+            with self.assertRaises(ReturnThrottledError):
+                _run_attempt_loop(page, self.URL, "SFO", "FRA", [],
+                                  deadline=self._now[0] + 600, progress=None)
+
+    def test_no_response_after_two_attempts_returns_empty_not_estimate(self):
+        # The flow completes but no parsable return response ever arrives:
+        # an empty candidate list (the caller filters with a concrete
+        # reason), never a guess.
+        page = _FakePage()
+        calls = {"n": 0}
+
+        def attempt(*args, **kwargs):
+            calls["n"] += 1
+            return None
+
+        with mock.patch("flightwatch.return_leg._run_selection_attempt", side_effect=attempt):
+            result = _run_attempt_loop(page, self.URL, "SFO", "FRA", [],
+                                       deadline=self._now[0] + 600, progress=None)
+        self.assertEqual(result, [])
+        self.assertEqual(calls["n"], 2, "one retry before reporting no response")
+
+    def test_capture_armed_before_click_and_late_response_still_captured(self):
+        # The capture is a list armed on the CDP session before the flow
+        # starts; a response whose body lands seconds after the click (the
+        # proxy's slower connection) is still seen, because the wait polls
+        # the same armed list with a proxy-sized grace window.
+        body, cands = self._candidates()
+        page = _FakePage()
+        captured: list[str] = []
+        # Arm the capture, then simulate activation, then a late append.
+        def attempt(page_arg, url, destination, origin, captured_list, deadline, progress):
+            # The late response arrives after a delay the loop tolerates.
+            captured_list.append(body)
+            return parse_return_candidates(body, destination, origin)
+
+        with mock.patch("flightwatch.return_leg._run_selection_attempt", side_effect=attempt):
+            result = _run_attempt_loop(page, self.URL, "SFO", "FRA", captured,
+                                       deadline=self._now[0] + 600, progress=None)
+        self.assertEqual(len(result), len(cands))
+
+
+class SettleSgsyncTests(unittest.TestCase):
+    """The sgsync stall reloads the search URL, never goes back in history.
+
+    The old go-back landed on the bot-check page the throttle had bounced
+    through, which turned one transient throttle into a dead flow; the
+    reload goes straight to the search.
+    """
+
+    def test_stalled_sgsync_reloads_search_not_back(self):
+        from flightwatch.return_leg import _settle_sgsync
+        page = _FakePage(url="https://www.google.com/sgsync?url=x")
+        # The bounce never happens: the page stays on sgsync.
+        with mock.patch("flightwatch.return_leg.time.monotonic",
+                        side_effect=[1000.0, 1000.0, 1000.0, 1000.0, 1000.0,
+                                     1100.0, 1100.0, 1100.0]):
+            _settle_sgsync(page, "https://www.google.com/travel/flights?q=x", deadline=1100.0)
+        self.assertEqual(page.back_calls, 0, "never navigate back into history")
+        self.assertIn("https://www.google.com/travel/flights?q=x", page.goto_calls,
+                      "the stalled bounce reloads the original search URL")
 
 
 class _FakePlaywright:

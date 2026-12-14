@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -53,15 +54,29 @@ from .obscura import (
     OBSCURA,
     connect_obscura_over_cdp,
     cdp_endpoint_reachable,
-    ensure_no_bot_check,
     handle_consent_interstitial,
+    is_bot_check_page,
     resolve_transport,
 )
 
-# How long the browser flow may take in total, per origin.
-DEFAULT_FLOW_TIMEOUT_SECONDS = 90.0
+# How long the browser flow may take in total, per origin. The proxy latency
+# behind a residential endpoint stretches every step (initial render ~15s,
+# the return-selection response ~6s after activation on a clean run), and the
+# flow now retries through transient throttles, so the default budget is
+# generous; `--flow-timeout` still caps it per run.
+DEFAULT_FLOW_TIMEOUT_SECONDS = 240.0
 # Poll interval while waiting for the return-selection step to render.
 _POLL_SECONDS = 0.5
+# Per-render wait for the outbound results list to appear. A residential
+# proxy needs well over the 30s the pre-proxy code allowed; the budget is
+# min(this, the flow deadline) so a short deadline still fails fast.
+RESULTS_RENDER_WAIT_SECONDS = 90.0
+# Grace window after activation for the return-selection response to arrive
+# and be parsed, independent of how much of the overall budget is left.
+RETURN_CAPTURE_GRACE_SECONDS = 60.0
+# Back-off before retrying a flow attempt after a throttle (bot-check page).
+THROTTLE_BACKOFF_MIN_SECONDS = 5.0
+THROTTLE_BACKOFF_JITTER_SECONDS = 5.0
 
 _UA = (
     "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 "
@@ -98,6 +113,15 @@ class ReturnLegCandidate:
 
 class ReturnFlowError(FetchError):
     """The browser flow could not be completed (browser missing, page dead)."""
+
+
+class ReturnThrottledError(ReturnFlowError):
+    """The flow could not complete because Google kept serving bot-check pages.
+
+    A retryable throttle, not a code failure: the caller reports it as such
+    and the fares stay filtered with a concrete reason. Raised only after the
+    retry budget inside `complete_return_selection` is exhausted.
+    """
 
 
 # --- batchexecute response parsing -------------------------------------------
@@ -326,6 +350,19 @@ def _cdp_response_body(page, resp):
         return ""
 
 
+class _Throttled(Exception):
+    """Internal: a retryable throttle (bot-check page) hit mid-attempt.
+
+    The attempt loop in `complete_return_selection` catches this, backs off
+    briefly, and retries the selection instead of failing the whole origin -
+    the front-door fetch layer proved a retry clears transient throttles.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 def complete_return_selection(
     url: str,
     destination: str,
@@ -341,13 +378,23 @@ def complete_return_selection(
     the parsed return-leg candidates; an empty list means the flow completed
     but carried no verifiable return selection (the caller must then filter
     the itinerary out). A flow that cannot run at all (no browser, dead page,
-    persistent consent wall, bot-check page) raises ReturnFlowError.
+    persistent consent wall, or a throttle that survives the whole retry
+    budget) raises ReturnFlowError.
 
     The browser transport defaults to Obscura (CDP over
     `connect_over_cdp`); when its endpoint is unreachable the flow falls back
     to plain headless Chromium with a clear log line. An explicit `transport`
     (or FLIGHTWATCH_TRANSPORT) picks one; FLIGHTWATCH_FLOW_TRANSPORT=chromium
     forces the fallback path.
+
+    Behind a residential proxy every step is slower (initial render ~15s,
+    the return-selection response ~6s after activation on a clean run) and
+    Google answers with transient bot-check pages often, so the flow runs as
+    a loop of full attempts: each attempt reloads the search, waits for the
+    outbound results with a proxy-sized budget, activates the first one, and
+    waits for the return-selection response. A bot-check page mid-flow backs
+    off briefly and retries rather than failing the origin; the budget for
+    all attempts is `timeout`.
     """
     try:
         from playwright import sync_api as _sync_api
@@ -387,77 +434,218 @@ def complete_return_selection(
                 browser = _launch_browser(pw)
                 page = _new_context_page(browser, captured)
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=60000)
-
-            # Google sometimes answers with an sgsync redirect (a sync hop
-            # that bounces back to the search) instead of the results; wait
-            # for it to settle and reload once when it does.
-            _settle_sgsync(page, deadline)
-
-            # The consent interstitial is handled explicitly: a persistent
-            # wall or a bot-check page is a flow failure, never empty results.
-            ensure_no_bot_check(page)
-            _handle_consent(page, deadline)
-
-            # Wait for the outbound results to render and activate the first
-            # one, as one retryable step. The first answer is sometimes a
-            # transient empty/bot-check render, and the results list can
-            # re-render (and briefly lose its rows) between the count check
-            # and the activation, so the whole step runs in a loop: reload
-            # and retry while the deadline allows. The row sits under an
-            # overlay that intercepts pointer clicks, so it is focused and
-            # activated with the keyboard.
-            activated = False
-            last_exc: str = "the results never rendered"
-            while time.monotonic() < deadline and not activated:
-                try:
-                    if not _wait_for(page, lambda: page.locator(_SELECT_SELECTOR).count() > 0,
-                                     min(time.monotonic() + 30, deadline)):
-                        # A consent wall or bot-check page that appears (or
-                        # persists) is a flow failure, never an
-                        # empty-results answer.
-                        ensure_no_bot_check(page)
-                        _handle_consent(page, deadline)
-                        last_exc = "the Google Flights results never rendered"
-                        page.goto(url, wait_until="domcontentloaded", timeout=60000)
-                        _settle_sgsync(page, deadline)
-                        continue
-                    time.sleep(2)
-                    page.locator(_SELECT_SELECTOR).first.focus(timeout=10000)
-                    page.keyboard.press("Enter")
-                    activated = True
-                except FetchError:
-                    raise
-                except Exception as exc:
-                    last_exc = str(exc)
-                    time.sleep(1)
-            if not activated:
-                try:
-                    _handle_consent(page, deadline)
-                    ensure_no_bot_check(page)
-                except FetchError:
-                    raise
-                raise ReturnFlowError(f"could not complete the outbound selection: {last_exc}")
-
-            # The SPA then fetches the return selection via its own service
-            # call; wait for a candidate-bearing response.
-            if not _wait_for(page, lambda: _has_return_candidate(captured, destination, origin), deadline):
-                # The flow may still complete without a structured candidate
-                # (Google sometimes serves the return list rendered only);
-                # report what was captured rather than guessing.
-                if progress:
-                    progress("return-selection response did not carry a parsable return leg")
-                candidates: list[ReturnLegCandidate] = []
-            else:
-                candidates = []
-                for body in captured:
-                    candidates.extend(parse_return_candidates(body, destination, origin))
-            return candidates
+            return _run_attempt_loop(
+                page, url, destination, origin, captured, deadline, progress,
+            )
         finally:
             try:
                 browser.close()
             except Exception:
                 pass
+
+
+def _run_attempt_loop(
+    page,
+    url: str,
+    destination: str,
+    origin: str,
+    captured: list[str],
+    deadline: float,
+    progress: Callable[[str], None] | None,
+) -> list[ReturnLegCandidate]:
+    """Full selection attempts until candidates arrive, the budget runs out,
+    or a hard failure (consent wall, dead page) ends the flow.
+
+    One attempt is one load-activate-capture cycle (`_run_selection_attempt`);
+    a throttled or no-response attempt backs off briefly and retries while the
+    budget allows. When the budget is exhausted with a throttle seen, the flow
+    reports the retryable throttle (ReturnThrottledError); otherwise it keeps
+    the historical "could not complete the outbound selection" failure.
+    """
+    last_reason = "the results never rendered"
+    saw_throttle = False
+    attempts = 0
+    while time.monotonic() < deadline:
+        attempts += 1
+        attempt_deadline = min(deadline, time.monotonic() + RESULTS_RENDER_WAIT_SECONDS + RETURN_CAPTURE_GRACE_SECONDS)
+        try:
+            result = _run_selection_attempt(
+                page, url, destination, origin, captured, attempt_deadline, progress,
+            )
+        except _Throttled as exc:
+            saw_throttle = True
+            last_reason = f"Google served a bot-check page ({exc.reason})"
+            if progress:
+                progress(f"throttled mid-flow ({exc.reason}); backing off and retrying")
+            if not _backoff(deadline, THROTTLE_BACKOFF_MIN_SECONDS):
+                break
+            continue
+        except _NoResults as exc:
+            last_reason = f"the results never rendered ({exc.reason})"
+            if progress:
+                progress(f"outbound results never rendered; retrying the attempt")
+            if not _backoff(deadline, 2.0):
+                break
+            continue
+        if result is not None:
+            return result
+        # The attempt ran its course without a return-selection response.
+        last_reason = "the return-selection response never arrived"
+        if attempts >= 2:
+            # A second full attempt with no response means Google served the
+            # return list rendered-only (or nothing): report what was
+            # captured rather than retrying forever - an empty candidate list,
+            # never a guess.
+            if progress:
+                progress("return-selection response did not carry a parsable return leg")
+            return []
+        if not _backoff(deadline, 2.0):
+            break
+    if saw_throttle:
+        raise ReturnThrottledError(
+            f"could not complete the return-selection flow: {last_reason} "
+            "(retried through the whole budget)"
+        )
+    raise ReturnFlowError(f"could not complete the outbound selection: {last_reason}")
+
+
+def _backoff(deadline: float, seconds: float) -> bool:
+    """Sleep up to `seconds` (plus jitter); False when the budget is spent."""
+    nap = seconds + random.uniform(0, min(seconds, THROTTLE_BACKOFF_JITTER_SECONDS))
+    if time.monotonic() + nap >= deadline:
+        return False
+    time.sleep(nap)
+    return True
+
+
+def _goto_timeout_ms(deadline: float) -> int:
+    """Goto timeout in ms, clamped to the time remaining in `deadline`."""
+    remaining = deadline - time.monotonic()
+    return max(min(60000, int(max(remaining, 0.0) * 1000)), 1000)
+
+
+def _run_selection_attempt(
+    page,
+    url: str,
+    destination: str,
+    origin: str,
+    captured: list[str],
+    deadline: float,
+    progress: Callable[[str], None] | None,
+) -> list[ReturnLegCandidate] | None:
+    """One load-activate-capture attempt.
+
+    Returns the parsed candidates when the return-selection response arrived
+    and carried parsable return legs; None when the attempt ran its course
+    without one (retryable); raises `_Throttled` on a bot-check page (the
+    caller retries after a back-off) and `FetchError` on a persistent consent
+    wall or an un-runnable page (hard flow failures).
+    """
+    # The initial load is retryable network slowness, not a hard failure:
+    # a timeout or connection error here converts to _NoResults so the
+    # caller backs off and retries the attempt (the reload inside the render
+    # loop is already handled the same way); an unclassified Playwright
+    # error must never escape and crash the whole recrawl run.
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=_goto_timeout_ms(deadline))
+    except FetchError:
+        raise
+    except Exception as exc:
+        raise _NoResults(f"the search load failed: {exc}") from exc
+
+    # A bot-check answer (google.com/sorry/...) is a throttle, never results:
+    # let the caller back off and retry the whole attempt.
+    if is_bot_check_page(page):
+        raise _Throttled(f"bot-check page on load ({page.url[:120]})")
+
+    # The consent interstitial is handled explicitly: a persistent wall is a
+    # flow failure, never empty results.
+    _handle_consent(page, deadline)
+
+    # Wait for the outbound results to render. The row sits under an overlay
+    # that intercepts pointer clicks, so it is focused and activated with the
+    # keyboard. The first answer is sometimes a transient empty/bot-check
+    # render and the results list can re-render (and briefly lose its rows)
+    # between the count check and the activation, so the whole wait runs in a
+    # loop: a throttle or a dead render reloads the search and retries while
+    # the attempt's budget allows. Google sometimes answers with an sgsync
+    # redirect (a sync hop that bounces back to the search) instead of the
+    # results; that hop is waited out, never navigated back through.
+    activated = False
+    last_reason = "the results never rendered"
+    render_deadline = min(deadline, time.monotonic() + RESULTS_RENDER_WAIT_SECONDS)
+    while time.monotonic() < render_deadline and not activated:
+        try:
+            if "sgsync" in page.url:
+                _settle_sgsync(page, url, min(render_deadline, time.monotonic() + 30.0))
+            if not _wait_for(page, lambda: page.locator(_SELECT_SELECTOR).count() > 0,
+                             min(time.monotonic() + 15.0, render_deadline)):
+                if is_bot_check_page(page):
+                    last_reason = f"bot-check page while waiting for results ({page.url[:120]})"
+                else:
+                    # A consent wall that appeared is handled, not mistaken
+                    # for empty results.
+                    _handle_consent(page, min(deadline, time.monotonic() + 15.0))
+                if time.monotonic() >= render_deadline:
+                    break
+                # Reload the search (never go back into the history the
+                # throttle bounced through) and keep waiting.
+                page.goto(url, wait_until="domcontentloaded", timeout=_goto_timeout_ms(deadline))
+                continue
+            time.sleep(2)
+            page.locator(_SELECT_SELECTOR).first.focus(timeout=10000)
+            page.keyboard.press("Enter")
+            activated = True
+        except _Throttled:
+            raise
+        except FetchError:
+            raise
+        except Exception as exc:
+            last_reason = str(exc)
+            time.sleep(1)
+    if not activated:
+        # A bot-check page at the end of the render wait is the retryable
+        # throttle; anything else is the attempt's honest "never rendered".
+        if is_bot_check_page(page):
+            raise _Throttled(last_reason)
+        raise _NoResults(last_reason)
+
+    # The SPA then fetches the return selection via its own service call; the
+    # capture was armed on the CDP session before this click. Wait for a
+    # candidate-bearing response, watching for a throttle mid-wait. Over the
+    # proxy the response can be slow: the wait is its own proxy-sized window,
+    # independent of the render budget the attempt started with.
+    capture_deadline = min(deadline, time.monotonic() + RETURN_CAPTURE_GRACE_SECONDS)
+    while time.monotonic() < capture_deadline:
+        if _has_return_candidate(captured, destination, origin):
+            candidates: list[ReturnLegCandidate] = []
+            for body in captured:
+                candidates.extend(parse_return_candidates(body, destination, origin))
+            return candidates
+        if is_bot_check_page(page):
+            raise _Throttled(f"bot-check page during the return-selection wait ({page.url[:120]})")
+        time.sleep(_POLL_SECONDS)
+    if progress:
+        progress(
+            f"no parsable return-selection response within the capture window "
+            f"({len(captured)} FlightsFrontendService response(s) captured)"
+        )
+    # No parsable response within the grace window: retryable, not fatal.
+    return None
+
+
+class _NoResults(Exception):
+    """Internal: the outbound results never rendered in this attempt.
+
+    Retryable like a throttle but without the bot-check semantics; the
+    caller simply retries the attempt (a fresh load), and the historical
+    'could not complete the outbound selection' failure surfaces when the
+    whole budget runs out.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 def _new_context_page(browser, captured: list[str]):
@@ -495,20 +683,22 @@ def _handle_consent(page, deadline: float) -> None:
     handle_consent_interstitial(page, timeout=budget)
 
 
-def _settle_sgsync(page, deadline: float) -> None:
+def _settle_sgsync(page, url: str, deadline: float) -> None:
     """Wait out Google's sgsync sync redirect, reloading once if needed.
 
     The sync hop lands on a google.com/sgsync URL that bounces back to the
     search on its own; waiting for the bounce is what lets the results
     render. When the bounce stalls, one reload of the original search URL
-    gets through.
+    gets through. (Reloading, not going back: history can hold the
+    bot-check page the throttle bounced through, and navigating back to it
+    is what turned one transient throttle into a dead flow.)
     """
     try:
         if "sgsync" not in page.url:
             return
         _wait_for(page, lambda: "sgsync" not in page.url, deadline)
         if "sgsync" in page.url:
-            page.go_back(wait_until="domcontentloaded", timeout=30000)
+            page.goto(url, wait_until="domcontentloaded", timeout=_goto_timeout_ms(deadline))
     except Exception:
         pass
 
