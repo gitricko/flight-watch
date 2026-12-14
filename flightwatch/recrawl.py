@@ -69,7 +69,10 @@ from .fetch import (
 from .obscura import (
     OBSCURA,
     cdp_endpoint_reachable,
+    cdp_url,
+    obscura_serve_command_redacted,
     obscura_transport,
+    resolve_proxy,
     resolve_transport,
 )
 from .prices import PricePoint
@@ -380,12 +383,23 @@ def _leg_stop_city(legs: list[LegInfo]) -> str:
 
 
 def _carriers_for(legs: list[LegInfo]) -> str:
-    """Distinct marketing carrier codes across a leg list."""
-    seen: list[str] = []
+    """Distinct marketing carriers of a leg list, as display names.
+
+    The carrier name is what the payload itself carries (e.g. "Spring
+    Airlines" for 9C, "Singapore Airlines" for SQ); the code is the fallback
+    when a leg carries no name. Distinct by the code, so legs sharing a
+    carrier join once. When extraction cannot confirm any carrier the
+    literal "Unknown" is reported - an invented carrier is never substituted.
+    """
+    codes: list[str] = []
+    names: list[str] = []
     for leg in legs:
-        if leg.carrier and leg.carrier not in seen:
-            seen.append(leg.carrier)
-    return " / ".join(seen) or "Unknown"
+        ident = leg.carrier or leg.flight_number
+        if not ident or ident in codes:
+            continue
+        codes.append(ident)
+        names.append(leg.carrier_name or ident)
+    return " / ".join(names) or "Unknown"
 
 
 def _verify_return_leg(
@@ -577,7 +591,7 @@ def _extract_itineraries(
             layover_minutes=layover,
             per_ticket_price_cents=point.price_cents,
             currency=spec.currency,
-            booking_url=_build_booking_url(watch, point),
+            booking_url=_build_booking_url(watch, point, spec.departure_date, spec.return_date),
             return_stops=max(0, len(ret_legs) - 1),
             return_stop_city=ret_stop_city,
             return_layover_minutes=ret_layover,
@@ -644,18 +658,30 @@ def _lookup_record(point: PricePoint) -> Any:
     return fetch_day_record(point.watch_id, point.departure_date, point.itinerary_id)
 
 
-def _build_booking_url(watch: Watch, point: PricePoint) -> str:
-    """Build a Google Flights booking URL for the itinerary."""
+def _build_booking_url(
+    watch: Watch,
+    point: PricePoint,
+    departure_date: str,
+    return_date: str,
+) -> str:
+    """Build a Google Flights booking URL for the itinerary.
+
+    The `from ... to ...` dates are the spec's fixed departure/return dates -
+    the dates the fare was actually quoted for. (The watch window's first
+    date is today; building the link from it emitted a today-to-today search
+    that did not reproduce the quoted trip.)
+    """
     from urllib.parse import urlencode
     base = "https://www.google.com/travel/flights"
     params = {
-        "q": f"roundtrip flights from {watch.origin} to {watch.destination} "
-             f"from {watch.date_window.departure_dates()[0]} "
-             f"to {point.return_date or _dt.date.fromisoformat(watch.date_window.departure_dates()[0]).isoformat()}",
+        "q": f"flights from {watch.origin} to {watch.destination} "
+             f"from {departure_date} to {return_date}",
         "curr": watch.currency,
         "hl": "en",
         "gl": "us",
     }
+    if watch.trip == "roundtrip":
+        params["q"] = "roundtrip " + params["q"]
     if point.stop_count == 0:
         params["q"] += " nonstop"
     if point.cabin != "economy":
@@ -890,7 +916,24 @@ def _select_fetch_transport(args: argparse.Namespace, origin: str):
     through the fetch layer's payload parsing unchanged). When the endpoint
     is unreachable this logs clearly and falls back to the HTTP JSON path /
     plain Chromium per the resolved transport name - never a crash.
+
+    A configured proxy (see `flightwatch.obscura.resolve_proxy`: the
+    `--proxy` CLI flag or FLIGHTWATCH_OBSCURA_PROXY / OBSCURA_PROXY) is wired
+    into the obscura serve invocation this run uses - never silently ignored.
+    The endpoint is only ever taken from configuration; no credential is
+    defaulted here or in any tracked file.
     """
+    proxy = resolve_proxy(getattr(args, "proxy", None))
+    if proxy:
+        # The serve invocation this run needs; the credential itself never
+        # appears in any log line, report, spec, or tracked file - only the
+        # redacted display form does.
+        print(
+            f"  [{origin}] using a residential proxy for the obscura serve "
+            f"invocation ({obscura_serve_command_redacted(proxy=proxy)}); "
+            f"CDP endpoint: {cdp_url()}",
+            file=sys.stderr,
+        )
     preferred = getattr(args, "transport", None)
     name = resolve_transport(preferred)
     if name == OBSCURA and cdp_endpoint_reachable():
