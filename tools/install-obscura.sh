@@ -9,6 +9,14 @@
 #   tools/install-obscura.sh serve     # start `obscura serve --stealth`
 #   tools/install-obscura.sh path      # print the installed binary path
 #
+# Version pinning: each pinned release variant has its SHA-256 hash pinned in
+# EXPECTED_SHA256 below (computed from the official release assets, which
+# match the upstream SHA256SUMS file). The installer refuses to install a
+# download whose hash does not match. Bumping OBSCURA_VERSION therefore
+# REQUIRES adding the new release's hashes to EXPECTED_SHA256 - the version
+# check alone cannot detect a tampered or corrupted binary. Use
+# tools/deps-check.sh to learn when a newer release exists.
+#
 # Environment:
 #   OBSCURA_VERSION   pinned version to install (default 0.2.9)
 #   OBSCURA_HOME      install directory (default <repo>/.tools/obscura)
@@ -51,6 +59,46 @@ asset_url() {
   esac
 }
 
+asset_os() {
+  case "$(uname -s)" in
+    Linux)  echo linux ;;
+    Darwin) echo macos ;;
+    *)      die "unsupported OS: $(uname -s)" ;;
+  esac
+}
+
+# SHA-256 of each official v0.2.9 release asset (matches the release's
+# SHA256SUMS file). Keyed by variant; a variant missing here means the pin
+# was not updated for that release - see the version-pinning note above.
+EXPECTED_SHA256=(
+  "obscura-aarch64-$(asset_os)-stealth.tar.gz|9095f97a6d6c6dfed88a95bc8ee2eb91d2a7d002dbe9f25d64d511a7cc7657ea"
+  "obscura-x86_64-$(asset_os)-stealth.tar.gz|4404ed0ca6f96152a1f57aae2dc3dd41e138da16ac5182d03cdec97a2de28d2f"
+  "obscura-x86_64-windows-stealth.zip|be01f311fa7cd534d1d3eee4233868f856d3d24238d9f44f4a5c6a0a09b61646"
+)
+
+expected_sha256() {
+  # Echo the pinned hash for an asset filename; non-zero if the variant
+  # has no pinned hash (OBSCURA_VERSION was bumped without updating them).
+  local asset="$1" entry key value
+  for entry in "${EXPECTED_SHA256[@]}"; do
+    key="${entry%%|*}"; value="${entry#*|}"
+    if [ "$key" = "$asset" ]; then echo "$value"; return 0; fi
+  done
+  return 1
+}
+
+verify_sha256() {
+  # Die unless the file's SHA-256 matches the pinned hash for the release
+  # asset it was downloaded as ($2; the local name alone is not enough).
+  local file="$1" asset="$2" expected actual
+  expected="$(expected_sha256 "$asset")" \
+    || die "no pinned SHA-256 for $asset (OBSCURA_VERSION=${OBSCURA_VERSION}); update EXPECTED_SHA256 in tools/install-obscura.sh for this release"
+  actual="$(sha256sum "$file" | awk '{print $1}')"
+  if [ "$actual" != "$expected" ]; then
+    die "SHA-256 mismatch for $asset: got $actual, expected $expected (refusing to install a tampered or corrupted download)"
+  fi
+}
+
 do_install() {
   local variant url tmp bin
   variant="$(host_variant)"
@@ -64,16 +112,18 @@ do_install() {
   fi
 
   tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' EXIT
+  trap '[ -n "${tmp:-}" ] && rm -rf "$tmp" || true' EXIT
   echo "downloading $url"
   case "$variant" in
     *windows*)
       curl -fL --retry 3 -o "$tmp/obscura.zip" "$url" || die "download failed"
+      verify_sha256 "$tmp/obscura.zip" "obscura-${variant}.zip"
       unzip -q "$tmp/obscura.zip" -d "$tmp"
       bin="$tmp/obscura.exe"
       ;;
     *)
       curl -fL --retry 3 -o "$tmp/obscura.tar.gz" "$url" || die "download failed"
+      verify_sha256 "$tmp/obscura.tar.gz" "obscura-${variant}.tar.gz"
       tar -xzf "$tmp/obscura.tar.gz" -C "$tmp"
       bin="$tmp/obscura"
       ;;
